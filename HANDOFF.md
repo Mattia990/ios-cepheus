@@ -38,9 +38,18 @@ Last updated **2026-11-28** (newest work first under "Start here"). Read this fi
   a 44-pt remote root layer to the host bounds, and `SWEETMTL_MAINSNAP=1` to repeat the
   two-phase geometry nudge on the main queue with `layoutIfNeeded` (the completion thread
   may not trigger the app's layout). Test `CONTEXTFIX` and `MAINSNAP` separately.
-- **Phone state.** `/var/local/mtl2.log` 384,020 bytes, 685 MiB free; `mtl2.log` and the
-  `compositor-*.raw`/`drawable.raw` files should be truncated after the next test. Maps 329
-  is running; the screen is on the Maps screen with a black map area.
+- **Build `70a8759`.** Adds `logHostingContext` (under `INTROSPECT=1`) plus the
+  `SWEETMTL_CONTEXTFIX=1` and `SWEETMTL_MAINSNAP=1` knobs. Run diagnostic-only first: the
+  log should name the hosting layer's class chain, `contextId`, and the `CAContext` root
+  bounds. If the root is 44 pt, test `CONTEXTFIX=1`; if the context is absent or already
+  375x812, test `MAINSNAP=1`. Install with the Wi-Fi `scp-put.py`/`rename` sequence, kill
+  Maps, truncate `mtl2.log`, restart `backboardd`, open Maps, then pull the log and
+  `compositor-*.raw`.
+- **Phone state after cleanup.** Maps 329 was killed, `/var/local/mtl2.log` and the
+  `compositor-2/3/10/13.raw`, `drawable.raw`, `compositor-sampled.raw` and
+  `compositor-map.raw` files were truncated to 0 bytes (the files remain for the next dump);
+  `/bin/df -h` now shows 745 MiB free. The current boot is still `backboardd` 58,
+  `SpringBoard` 25.
 
 ### Maps: the filesystem was full; the new diagnostics load and the app tree is clean (2026-11-28)
 
