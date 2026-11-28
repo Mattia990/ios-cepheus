@@ -5,6 +5,40 @@ Last updated **2026-11-28** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: the remote context root is full-screen; `MAINSNAP` does not fix the strip (2026-11-28)
+
+- **`0a267fb` installed and the context diagnostic ran.** `_MKMapLayerHostingLayer` (depth 2)
+  has `context <CAContext: ...>`; its `layer`/root is a `UIWindowLayer` at 375x812, and the
+  context tree is 375x812 down to depth 6. The remote-root hypothesis is dead: the remote
+  window root is not 44 pt. The context's depth-6 layer has five sublayers; the map layer
+  inside that remote tree is the remaining suspect. `logHostingContextLayer` stopped at
+  depth 6, exactly before those sublayers.
+- **`MAINSNAP=1` does not fix the strip.** On the `mainsnap.env` run (display surfaces
+  91/92/99), the display 91/92 probe is `mean 32.0 24.1 21.6 center 0,0,0 upper 0,0,0`;
+  the 4x4 grid is `1110101b 00000000 1d1c1c1c 353a332a` (top row map, second row black).
+  The main snap logged phase 0 `359x796` and phase 1 `367x804`: it captured the map view
+  after the completion-thread snap had already shrunk it, so it restored 367x804 instead
+  of 375x812. It also briefly changed the MetalLayer drawable to 1101x2412. Do not use
+  `MAINSNAP=1` as a fix.
+- **Freeze a display dump before pulling it.** `backboardd` rewrites `display-*.raw` every
+  40 s; `scp-get.py` stalls if it reads during a rewrite. `rename` the file to
+  `display-<id>-frozen.raw` first, then pull the frozen copy. This worked for
+  `display-72-frozen.raw` (11,225,088 bytes).
+- **Next build: `CONTEXTFIX=2`.** `logHostingContextLayer` now walks to depth 10 and logs
+  `bg`/`opaque`. `fixHostingContextLayer` walks the context tree on the first eight
+  presents and, with `SWEETMTL_CONTEXTFIX=2`, resizes any small (<100 pt) map-like layer
+  (`CAImageQueue` contents or `CAMetalLayer` class) to the host bounds; it logs every
+  small layer it sees (`context small`) and every resize (`context fix`). `CONTEXTFIX=1`
+  is unchanged. Test: install, `contextfix2.env`, truncate the log, restart
+  `backboardd`, pre-create the new display IDs, open Maps, wait for the map, freeze/pull
+  the display dumps, and check the grid. If the log shows the 36-pt layer but `context
+  fix` does not appear, the layer is not map-like by the current test; use the `context
+  small` line to target it in the next build.
+- **Phone state after the `MAINSNAP` run.** `backboardd` 2211, `SpringBoard` 2213, Maps
+  2241; display surfaces 91/92/99; 961 MiB free. `/var/local/mtl2-env` is `mainsnap.env`;
+  the `mainsnap-run.log` is 129,788 bytes. Maps is still running; kill it and truncate
+  the log before the next install.
+
 ### Maps: a cold boot still clips the map to 44 pt; the app drawable is full-screen (2026-11-28)
 
 - **The phone was not offline.** The earlier "phone went offline / low-battery shutdown"
