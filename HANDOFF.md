@@ -1,9 +1,35 @@
 # Handoff: iOS on Xiaomi Mi 9 (cepheus)
 
-Last updated **2026-11-27** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
+Last updated **2026-11-28** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
 (hardware facts, test loop, bootloader rules).
 
 ## Start here (next session)
+
+### Maps: immediate present keeps the app alive; the strip is the render server's 44 pt layer (2026-11-28)
+
+- **PRESENT=immediate test (`8b45e0a`, env-only).** `PRESENT=immediate`, `TX=0`,
+  `COMPOSITOR=0`, `COMPDUMP=0`, `CLEARBG=2`, `SNAP=1`, `KILLANIM=0`, `DUMP_DISPLAY=1`,
+  `DUMP_DRAWABLE=1`; Maps 3385. The app does not block: `S c2114/0 d2114 p96 ...`, and it
+  presents at least 300 frames (surfaces 160-164 recycled). The `PRESENT=wait` stall is
+  the wait itself, not a dead GPU.
+- **The strip is still the 132-px (44 pt) map layer.** Display 140/141 are the map strip
+  over black; the app's late drawable (id 164, commit 959) is a full map (`mean
+  120.0 69.4 33.2`, nonblack 43005/43005). The app's layer chain is 375x812 at present 0
+  (model and presentation, `animations none`), so the render server's copy is the stale
+  44 pt one. The map is full-screen until the location alert, then reverts to the strip.
+- **New build (local).** `NativeBridgeMetalFrontend.mm` adds `SWEETMTL_KILLGEOM=1`
+  (remove only `bounds`/`position`/`frame`/`transform` animations on the layer chain for
+  the first 600 presents; `KILLANIM` stays 0), `SWEETMTL_SNAPEVERY=<n>` (repeat the
+  two-phase 367x804 -> 375x812 nudge every n presents), and `layer presentation` logs at
+  present 0 and every 30th present below 600.
+- **Test plan.** Install the artifact, restart `backboardd`/`SpringBoard`, pre-create the
+  display dumps for the new surfaces, set `PRESENT=immediate`, `KILLGEOM=1`,
+  `SNAPEVERY=0`, `SNAP=1`, `KILLANIM=0`, launch Maps, dismiss the alert, pan. If the strip
+  returns, set `SNAPEVERY=60` (env-only, relaunch Maps). Pull `mtl2.log` and the display
+  dumps.
+- **Phone.** `192.168.1.100`; Maps 3385, `backboardd` 3161, `SpringBoard` 3163; display
+  surfaces 140/141/148/150; `/var/local/mtl2.log` holds only Maps' lines (the old
+  `backboardd` fd writes to the unlinked inode). Env currently `PRESENT=immediate`, `TX=0`.
 
 ### Maps: the drawable has the map; the compositor's map draw still yields a top strip (2026-11-27)
 
@@ -34,25 +60,35 @@ Last updated **2026-11-27** (newest work first under "Start here"). Read this fi
   35/36 went from `mean 56.9 55.0 53.0` (alert) to
   `mean 29.7 25.2 21.6 center 56,44,37 upper 0,0,0` to `mean 31.6 25.8 21.6 center 0,0,0`.
   Do not use KILLANIM for the map-strip test.
-- **New diagnostic build (local, not pushed).** `NativeBridgeMetalFrontend.mm` now:
-  - keeps every vertex-buffer binding (indices 0-7) and the index buffer/offset/type/count
-    current at a draw;
-  - on the first four map-like full-size draws (`mean red > 80`), dumps
-    `/var/local/compositor-map.raw` (the sampled app surface), `/var/local/compositor-ib.raw`
-    and `/var/local/compositor-vb0..7.raw`, and logs `compositor map geometry`, the index values
-    and each buffer's offset/length/first eight floats;
-  - logs `compositor maps draw ... slot ... viewport ...` for the map texture at any slot (it was
-    at slot 3, so the old slot-0-only line never fired);
-  - logs the pass target/clear/load/store with the geometry;
-  - dumps the first eight presented app drawables (`drawable.raw`) before the 40 s throttle.
-- **Test plan.** Pre-create `/var/local/compositor-map.raw`, `compositor-ib.raw` and
-  `compositor-vb0..7.raw` as 0666 (new names via `scp0` + `rename`). Install the artifact,
-  restart `backboardd`/`SpringBoard`, launch Maps (second launch), dismiss the alert, wait for
-  the map, pan. Pull `mtl2.log` and the dumps. If the map draw's vertex buffer is a
-  `1125x132` quad, the render server still has the 44 pt launch frame; if it is full-screen,
-  the strip comes from a later draw/clip or the sampled texture.
-- **Phone.** `192.168.1.100`; Maps killed for the install; display surfaces 35/36/43/46;
-  `/var/local/mtl2.log` and `mtl2-bo.log` truncated; env is the base+`COMPDUMP` config above.
+- **Geometry diagnostic build `8b45e0a` installed.** Artifact hashes: `SweetMetal2`
+  `404d6b5b...` (21,637,440 bytes), dylib `23e5288e...` (17,294,896 bytes), `CodeResources`
+  `d522bffc...` (2,042 bytes), Info.plist `82f7230b...`. All four pulled back and matched.
+  It keeps every vertex-buffer binding (indices 0-7) and the index buffer current at a draw,
+  dumps `/var/local/compositor-map.raw`, `compositor-ib.raw`, `compositor-vb0..7.raw` on the
+  first four map-like full-size draws (`mean red > 80`), logs `compositor map geometry/index/
+  indices/vertex buffer`, and dumps the first eight presented app drawables.
+- **The map draw is full-screen, not the 44 pt strip.** The map draw samples texture 125 at
+  slot 3 with `scissor 0,0 1125x2436`; its vertex buffer at offset 1376 contains the 1.2x
+  overscan quad `(-112.5,-243.6)` .. `(1237.5,2679.6)`, indices `0,1,2,2,3,0`. The separate
+  `1125x132` quad in the trace has no map texture in slots 0-3; it is the launch snapshot layer.
+  The display's map content is exactly rows 0-131 of the map surface, then black, which matches
+  that snapshot strip rather than the full-screen map draw.
+- **The live map dies because Maps stops presenting.** With `PRESENT=wait`, the map is fully
+  visible at first; after Allow + pan the strip flashes and then the map area goes black. Maps
+  presents 0-7 (surfaces 152/153/154/155/156), then blocks at the next present
+  (`drawable direct present surface 154`, no `present 8`). Maps CPU time is static (blocked);
+  the display settles at `mean 15.5 10.3 8.5` (status bar + snapshot strip + bottom sheet).
+- **`SWEETMTL_TX=0` does not fix the hang.** It clears `presentsWithTransaction` on the
+  MetalLayer (logged `cleared presentsWithTransaction on MetalLayer`, layer flag 0), but Maps
+  still stops after present 7 and blocks in the same place. The CA transaction handoff is not
+  the cause. `backboardd`'s GPU timing stays healthy (`commit-to-complete max 116 ms`), so the
+  app's own command buffer wait is the stall.
+- **Next.** Test `PRESENT=immediate` (env-only, no build) to see whether the app continues past
+  the wait; if it still stops, add a command-buffer watchdog that logs the hung buffer's
+  `encodedWork` (render passes, draws, pixels) and waits with a timeout.
+- **Phone.** `192.168.1.100`; display surfaces 140/141/148; env currently `PRESENT=wait`,
+  `TX=0`, `COMPOSITOR=0`, `COMPDUMP=0`, `CLEARBG=2`, `SNAP=1`, `DUMP_DISPLAY=1`,
+  `DUMP_DRAWABLE=1`; `/var/local/mtl2.log` truncated before the test.
 
 ### Maps: CLEARBG=2 puts the map in the drawable; the compositor still shows black except a flashing patch (2026-11-27)
 

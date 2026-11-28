@@ -2531,6 +2531,37 @@ static void killLayerAnimations(id drawable) {
   layer=[layer valueForKey:@"superlayer"];
  }
 }
+// SWEETMTL_KILLGEOM=1 removes only the geometry animations (bounds/position/frame/transform)
+// from the drawable's layer chain. The launch layout animation freezes in the render server at
+// its 44 pt start value even when the app's layer tree reports no animation keys, and the removal
+// is what drops the render server's copy back to the model bounds. Unlike SWEETMTL_KILLANIM,
+// this leaves the map's contents animations alone, so the live view keeps updating.
+static void killGeometryAnimations(id drawable) {
+ const char *value=getenv("SWEETMTL_KILLGEOM");
+ if(!value || !*value || *value=='0')return;
+ static const char *keys[]={"bounds","position","frame","transform"};
+ id layer=[drawable valueForKey:@"layer"];
+ for(unsigned depth=0;depth<8 && layer;depth++) {
+  SEL remove=NSSelectorFromString(@"removeAnimationForKey:");
+  if([layer respondsToSelector:remove]) {
+   for(unsigned i=0;i<sizeof(keys)/sizeof(keys[0]);i++)
+    ((void(*)(id,SEL,id))objc_msgSend)(layer,remove,[NSString stringWithUTF8String:keys[i]]);
+  }
+  layer=[layer valueForKey:@"superlayer"];
+ }
+}
+// SWEETMTL_SNAPEVERY=<n> repeats the two-phase geometry nudge every n presents, so a render
+// server that falls back to the 44 pt launch frame (for example when the location alert
+// appears) is pushed to the app's 375x812 bounds again. 0 keeps the one-shot launch snap.
+static int snapEveryPresents(void) {
+ static int every=-1;
+ if(every<0) {
+  const char *value=getenv("SWEETMTL_SNAPEVERY");
+  every=value?atoi(value):0;
+  if(every<0)every=0;
+ }
+ return every;
+}
 // The render server can keep the map layer at the launch frame's bounds (44 pt, the status bar)
 // while the app's model and presentation layers are 375x812. Setting a different value and then
 // restoring it in one transaction is coalesced to a no-op, so the change has to span two presents:
@@ -2679,10 +2710,11 @@ static void presentDrawableDirect(id drawable,const char *kind,void (^present)(v
  const BOOL main=[NSThread isMainThread];
  const PresentMode mode=presentModeForDrawable(drawable);
  if(presentCount==0){logDrawableLayer(drawable);logLayerChain(drawable);logBackingStore(drawable);logLayerPresentation(drawable);}
- else if(presentCount%600==599)logLayerPresentation(drawable);
+ else if(presentCount<600 ? presentCount%30==29 : presentCount%600==599)logLayerPresentation(drawable);
  // Launch animations can be added after the first frame; keep clearing them for the first few
  // seconds so the test does not depend on when the map view's expansion animation was installed.
  if(presentCount<300)killLayerAnimations(drawable);
+ if(presentCount<600)killGeometryAnimations(drawable);
  if(presentCount<4) {
   clearMapBackdrop(drawable);
   raiseMapLayer(drawable);
@@ -2690,7 +2722,12 @@ static void presentDrawableDirect(id drawable,const char *kind,void (^present)(v
  // Push the model geometry to the render server on the first two frames, before the app's own
  // transaction can leave it at the launch frame's 44 pt. The change has to span two presents so
  // Core Animation does not coalesce it back to the value the render server already has.
- if(presentCount<2)snapLayerGeometry(drawable,presentCount);
+ // SWEETMTL_SNAPEVERY repeats it for a render server that the location alert resets.
+ const int snapEvery=snapEveryPresents();
+ if(snapEvery>0) {
+  const uint64_t phase=presentCount%(uint64_t)snapEvery;
+  if(phase<2)snapLayerGeometry(drawable,phase);
+ } else if(presentCount<2)snapLayerGeometry(drawable,presentCount);
  if(presentCount<5 || presentCount%300==299)logDrawableLayer(drawable);
  NBCommandBuffer *commandBuffer=surface?surfaceCommand(surface):nil;
  const char *placement=mode==PresentWait?"waited on the app's thread":commandBuffer?"deferred to completion":"immediate";
