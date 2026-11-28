@@ -56,6 +56,11 @@ Last updated **2026-11-28** (newest work first under "Start here"). Read this fi
   candidates and their bounds, and the hosting class's ivars plus context/geometry method
   names. `SWEETMTL_CONTEXTFIX=1` still resizes a <100 pt root to the host bounds;
   `SWEETMTL_MAINSNAP=1` remains for the main-queue nudge. Run diagnostic-only first.
+- **`0a267fb` fixes the build failure.** `CGRectZero` is not visible through this file's
+  includes on the runner (`NativeBridgeMetalFrontend.mm:2646: use of undeclared identifier`);
+  the candidate-bounds code now uses a literal `CGRect` zero. The Turnip build succeeded;
+  the frontend compile stopped at this one error, so the next run will show whether the
+  rest of the new diagnostic compiles.
 - **Phone state after the `70a8759` run.** `backboardd` 971, `SpringBoard` 973, Maps 1001;
   `/var/local/mtl2.log` 125,906 bytes; 795 MiB free. Maps is still running; kill it and
   truncate the log before installing `b9f619f`.
