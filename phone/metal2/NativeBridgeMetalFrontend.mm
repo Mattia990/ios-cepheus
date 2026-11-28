@@ -1023,8 +1023,9 @@ static void logCompositorMapsDraw(const char *kind,unsigned long count) {
  if(gCompositorMapsDrawLogs++<96) {
   const MTLScissorRect r=gCompositorLastScissor;
   const MTLViewport v=gCompositorLastViewport;
-  NBLOG(@"native-metal: compositor maps draw %s %lu slot %u texture %u scissor %llu,%llu %llux%llu viewport %.1f,%.1f %.1fx%.1f",
-        kind,count,slot,texture,(unsigned long long)r.x,(unsigned long long)r.y,
+  NBLOG(@"native-metal: compositor maps draw %s %lu slot %u texture %u pass target %u off %lu scissor %llu,%llu %llux%llu viewport %.1f,%.1f %.1fx%.1f",
+        kind,count,slot,texture,gCompositorPassTarget,(unsigned long)gCompositorVertexOffset,
+        (unsigned long long)r.x,(unsigned long long)r.y,
         (unsigned long long)r.width,(unsigned long long)r.height,v.originX,v.originY,v.width,v.height);
  }
  if(gCompositorGeometryDumps.load()<4)dumpCompositorMapGeometry(bound,slot);
@@ -2887,6 +2888,9 @@ static void snapLayerGeometry(id drawable,uint64_t presentCount) {
   layer=[layer valueForKey:@"superlayer"];
  }
  if(transaction) ((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"commit"));
+ // A nested transaction only merges into the app's open transaction; flush sends it to the
+ // render server even when the app's runloop is in the middle of a render pass.
+ if(transaction) ((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"flush"));
 }
 // The snap above runs on the completion thread. The map view's own layout, which is what gives a
 // remote context its size, runs on the main thread; a bounds change made here may never reach it.
@@ -2955,6 +2959,52 @@ static void clearMapBackdrop(id drawable) {
  if(value[0]>='2') ((void(*)(id,SEL,id))objc_msgSend)(superlayer,NSSelectorFromString(@"setContents:"),nil);
  static std::atomic<uint64_t> logs;
  if(logs++<4) NBLOG(@"native-metal: cleared map backdrop %@ mode %s",NSStringFromClass([superlayer class]),value);
+}
+// The Maps bottom sheet is a sibling above the map view. On this stack the sheet container's
+// backing store comes out opaque black from y=44 down, which covers the live map below the
+// status bar. SWEETMTL_SHEETFIX=1 clears the sibling's background/contents/opaque, 2 hides it;
+// the log names the sibling so a cover can be told from a clipped map.
+static void fixSheetCover(id drawable) {
+ const char *value=getenv("SWEETMTL_SHEETFIX");
+ if(!value || !*value || *value=='0')return;
+ static std::atomic<uint64_t> logs;
+ id layer=[drawable valueForKey:@"layer"];
+ for(unsigned depth=0;depth<8 && layer;depth++) {
+  id superlayer=[layer valueForKey:@"superlayer"];
+  if(!superlayer)break;
+  NSArray *siblings=[superlayer valueForKey:@"sublayers"];
+  if([siblings isKindOfClass:[NSArray class]]) {
+   for(NSUInteger i=0;i<siblings.count;i++) {
+    id sibling=siblings[i];
+    if(sibling==layer)continue;
+    NSValue *frameValue=[sibling valueForKey:@"frame"];
+    if(![frameValue isKindOfClass:[NSValue class]])continue;
+    CGRect frame={{0,0},{0,0}};[frameValue getValue:&frame];
+    // The cover is the sheet container: starts at the status bar bottom, is wide and tall,
+    // and is a sibling above the map branch (which starts at y=0).
+    if(frame.origin.y<40 || frame.origin.y>=100 || frame.size.height<600 || frame.size.width<300)continue;
+    if(value[0]=='2') {
+     ((void(*)(id,SEL,BOOL))objc_msgSend)(sibling,NSSelectorFromString(@"setHidden:"),YES);
+     if(logs++<12)NBLOG(@"native-metal: sheet cover hidden depth %u index %lu %@ frame %@ contents %@",
+       depth,(unsigned long)i,NSStringFromClass([sibling class]),layerValue(sibling,@"frame"),layerContents(sibling));
+    } else {
+     Class colorClass=NSClassFromString(@"UIColor");
+     id clearColor=colorClass?((id(*)(id,SEL))objc_msgSend)(colorClass,NSSelectorFromString(@"clearColor")):nil;
+     id clearCGColor=clearColor?((id(*)(id,SEL))objc_msgSend)(clearColor,NSSelectorFromString(@"CGColor")):nil;
+     if(clearCGColor)((void(*)(id,SEL,id))objc_msgSend)(sibling,NSSelectorFromString(@"setBackgroundColor:"),clearCGColor);
+     ((void(*)(id,SEL,id))objc_msgSend)(sibling,NSSelectorFromString(@"setContents:"),nil);
+     ((void(*)(id,SEL,BOOL))objc_msgSend)(sibling,NSSelectorFromString(@"setOpaque:"),NO);
+     if(logs++<12)NBLOG(@"native-metal: sheet cover cleared depth %u index %lu %@ frame %@ contents %@",
+       depth,(unsigned long)i,NSStringFromClass([sibling class]),layerValue(sibling,@"frame"),layerContents(sibling));
+    }
+   }
+  }
+  layer=superlayer;
+ }
+ // The sheet layer may have an outer transaction open on the app's thread; flush is what
+ // actually sends the cleared geometry to the render server.
+ Class transaction=NSClassFromString(@"CATransaction");
+ if(transaction)((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"flush"));
 }
 static void raiseMapLayer(id drawable) {
  const char *value=getenv("SWEETMTL_Z");
@@ -3036,6 +3086,7 @@ static void presentDrawableDirect(id drawable,const char *kind,void (^present)(v
  const BOOL main=[NSThread isMainThread];
  const PresentMode mode=presentModeForDrawable(drawable);
  if(presentCount<8)fixHostingContext(drawable);
+ if(presentCount<120)fixSheetCover(drawable);
  if(presentCount==0){logDrawableLayer(drawable);logLayerChain(drawable);logAppWindows();logBackingStore(drawable);logHostingContext(drawable);logLayerPresentation(drawable);}
  else if(presentCount<600 ? presentCount%30==29 : presentCount%600==599)logLayerPresentation(drawable);
  // Launch animations can be added after the first frame; keep clearing them for the first few
