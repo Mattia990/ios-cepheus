@@ -5,6 +5,43 @@ Last updated **2026-11-28** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: a cold boot still clips the map to 44 pt; the app drawable is full-screen (2026-11-28)
+
+- **The phone was not offline.** The earlier "phone went offline / low-battery shutdown"
+  note was wrong: it had only dropped Wi-Fi and returned at the same boot (`backboardd`
+  3259, `SpringBoard` 3261, 876 MiB free). The user then rebooted it; the current boot is
+  `backboardd` 58, `SpringBoard` 25, Maps 329, display targets 2/3/10/13.
+- **Cold boot reproduces the strip.** After the reboot, `compositor-2.raw` (display target
+  2) has map/status-bar content only in rows 0-132 and black below; the Maps bottom sheet
+  and status bar are normal. The PNG (`coldboot-compositor-2.png`) shows the map area
+  black except the top 44 pt. The app drawable is a full-screen map (`mean 124.7 62.8
+  32.4`), the app-side chain is 375x812 at every depth, and snap phase 0/1 ran
+  (`367x804 -> 375x812`). A cold boot does not clear the render server's 44-pt copy.
+- **The map draw still has two geometries.** `COMPDUMP`/`MAPVERT` on the cold boot show
+  the first map draw at vertex-buffer offset 928 with a 1125x132 quad (the launch/first
+  frame), then the live draws at offset 1376 with the full-screen overscan quad
+  `(-112.5,-243.6)..(1237.5,2679.6)`. Both bind the app drawable at slot 3 and target the
+  display surface; the scissor is full-screen `0,0 1125x2436`. The display target still
+  ends up with only 132 rows of map, so a later draw or the per-layer transform, not the
+  scissor, is the clip.
+- **`ONLYMAP` result (warm boot before the reboot).** With `COMPOSITOR_ONLYMAP=1` the
+  screen was full black; a fast pan produced only a flashing stripe that disappeared.
+  Display dumps were black, so the map draw's output is the strip, not a separate cover
+  that `ONLYMAP` removed. The map-likeness filter (`mean red > 80`) is flaky on the dim
+  launch map, so the stripe was intermittent.
+- **Current hypothesis.** `_MKMapLayerHostingLayer` (depth 2) is the remaining outlier:
+  the app-side layer is 375x812, but the render server may be compositing a remote
+  context/root layer that is still 44 pt (the status-bar height). The app-side snap walks
+  only the local superlayer chain, so it cannot resize the remote context.
+- **Next diagnostic/fix build.** Log the hosting layer's class hierarchy, `contextId`,
+  `context`, and the `CAContext` root layer bounds; add `SWEETMTL_CONTEXTFIX=1` to resize
+  a 44-pt remote root layer to the host bounds, and `SWEETMTL_MAINSNAP=1` to repeat the
+  two-phase geometry nudge on the main queue with `layoutIfNeeded` (the completion thread
+  may not trigger the app's layout). Test `CONTEXTFIX` and `MAINSNAP` separately.
+- **Phone state.** `/var/local/mtl2.log` 384,020 bytes, 685 MiB free; `mtl2.log` and the
+  `compositor-*.raw`/`drawable.raw` files should be truncated after the next test. Maps 329
+  is running; the screen is on the Maps screen with a black map area.
+
 ### Maps: the filesystem was full; the new diagnostics load and the app tree is clean (2026-11-28)
 
 - **`d4b840d` installed (2026-11-28).** `SweetMetal2` `9e5e8b39...` (21,637,440 bytes),
@@ -54,6 +91,21 @@ Last updated **2026-11-28** (newest work first under "Start here"). Read this fi
 - **Next boot checklist.** Charge with a wall charger (the PC port reports
   `IsCharging=No`), cold boot, join Wi-Fi manually in Settings, then run `/bin/df -h`,
   `psx`, and `lsdir /var/local` before the ONLYMAP run. Do not reinstall the build.
+- **Live-pan run on the same warm boot (2026-11-28).** The phone reconnected without a
+  reboot; Maps 3646, `backboardd` 3259, `SpringBoard` 3261. After Allow + pan, the app
+  drawable is a full-screen map (mean ~`130 57 33` at the water edge) and the app-side
+  chain is 375x812 with `animations none`. Display 161/162 show the map only in rows 0-131;
+  rows 132+ are black, the bottom sheet and status bar are normal. The strip is a **crop**
+  of the live map's top rows, not a vertical squash: over rows 0-131 the crop error is
+  6374 vs 20648 for a full-map squash. Display 169 is a stale gray surface (`hash chg 0`).
+  This agrees with the `8b45e0a` result that the map draw itself is full-screen; a later
+  full-screen layer (the stale launch snapshot, map strip on top and black below) is the
+  remaining cover.
+- **Next: interactive `ONLYMAP`.** Battery is 11% but `isExtChg=1` (oslog
+  `chargeLevel 11`); keep it on the charger. Set `COMPOSITOR_ONLYMAP=1`, restart
+  `backboardd`/`SpringBoard`, truncate the log, launch Maps twice, pan, then pull the
+  display dumps. A full-screen map means the cover is a later non-map draw; a 132-px
+  strip means the map draw itself is clipped.
 
 ### Maps: app-side snaps cannot move the render server's 44-pt layer (2026-11-28)
 

@@ -11,6 +11,7 @@
 #import <IOSurface/IOSurfaceRef.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#include <dispatch/dispatch.h>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -2549,6 +2550,81 @@ static void logBackingStore(id drawable) {
   }
  });
 }
+// _MKMapLayerHostingLayer is the last local layer above the map view. If it is a CALayerHost,
+// its contextId names the render server context whose root layer the compositor actually draws;
+// that root can stay at the 44 pt launch height even when the host layer is 375x812. Log the
+// class chain and the context root, and with SWEETMTL_CONTEXTFIX=1 resize a 44 pt root to the
+// host bounds. The app-side snap walks only the local superlayer chain, so it never sees this.
+static void logHostingContextLayer(id layer,unsigned depth) {
+ if(!layer || depth>6)return;
+ NSArray *sublayers=[layer valueForKey:@"sublayers"];
+ NBLOG(@"native-metal: hosting context layer %u %@ bounds %@ frame %@ position %@ contentsScale %@ masks %@ hidden %@ opacity %@ contents %@ sublayers %lu",
+       depth,NSStringFromClass([layer class]),layerValue(layer,@"bounds"),layerValue(layer,@"frame"),
+       layerValue(layer,@"position"),layerValue(layer,@"contentsScale"),layerValue(layer,@"masksToBounds"),
+       layerValue(layer,@"hidden"),layerValue(layer,@"opacity"),layerContents(layer),
+       (unsigned long)([sublayers isKindOfClass:[NSArray class]]?sublayers.count:0));
+ if(![sublayers isKindOfClass:[NSArray class]])return;
+ for(NSUInteger i=0;i<sublayers.count && i<8;i++)logHostingContextLayer(sublayers[i],depth+1);
+}
+static void logHostingContext(id drawable) {
+ const char *value=getenv("SWEETMTL_INTROSPECT");
+ if(!value || !*value || *value=='0')return;
+ id layer=[drawable valueForKey:@"layer"];
+ for(unsigned depth=0;depth<8 && layer;depth++) {
+  NSString *name=NSStringFromClass([layer class]);
+  if([name rangeOfString:@"Hosting"].location!=NSNotFound ||
+     [layer respondsToSelector:NSSelectorFromString(@"contextId")]) {
+   static std::once_flag once;
+   std::call_once(once,[layer,name,depth]{
+    const bool hasContextId=[layer respondsToSelector:NSSelectorFromString(@"contextId")];
+    NBLOG(@"native-metal: hosting layer %@ at depth %u contextId %@ context %@",name,depth,
+          hasContextId?layerValue(layer,@"contextId"):@"?",
+          [layer respondsToSelector:NSSelectorFromString(@"context")]?layerValue(layer,@"context"):@"?");
+    for(Class cls=[layer class];cls;cls=class_getSuperclass(cls))
+     NBLOG(@"native-metal: hosting class %@",NSStringFromClass(cls));
+    if(!hasContextId)return;
+    @try {
+     const unsigned int contextId=[[layer valueForKey:@"contextId"] unsignedIntValue];
+     if(!contextId)return;
+     Class contextClass=NSClassFromString(@"CAContext");
+     if(!contextClass || ![contextClass respondsToSelector:NSSelectorFromString(@"contextWithId:")])return;
+     id context=((id(*)(id,SEL,unsigned int))objc_msgSend)(contextClass,NSSelectorFromString(@"contextWithId:"),contextId);
+     NBLOG(@"native-metal: hosting context id %u object %@",contextId,context?NSStringFromClass([context class]):@"nil");
+     if(!context)return;
+     id root=[context respondsToSelector:NSSelectorFromString(@"layer")]?[context valueForKey:@"layer"]:nil;
+     NBLOG(@"native-metal: hosting context root %@",root?NSStringFromClass([root class]):@"nil");
+     if(!root)return;
+     logHostingContextLayer(root,0);
+     const char *fix=getenv("SWEETMTL_CONTEXTFIX");
+     if(!fix || !*fix || *fix=='0')return;
+     NSValue *rootBoundsValue=[root valueForKey:@"bounds"];
+     NSValue *hostBoundsValue=[layer valueForKey:@"bounds"];
+     if(![rootBoundsValue isKindOfClass:[NSValue class]] || ![hostBoundsValue isKindOfClass:[NSValue class]])return;
+     CGRect rootBounds,hostBounds;[rootBoundsValue getValue:&rootBounds];[hostBoundsValue getValue:&hostBounds];
+     NBLOG(@"native-metal: hosting context bounds {{%g, %g}, {%g, %g}} host {{%g, %g}, {%g, %g}}",
+           rootBounds.origin.x,rootBounds.origin.y,rootBounds.size.width,rootBounds.size.height,
+           hostBounds.origin.x,hostBounds.origin.y,hostBounds.size.width,hostBounds.size.height);
+     if(rootBounds.size.height<=0 || rootBounds.size.height>=100 || hostBounds.size.height<=100)return;
+     Class transaction=NSClassFromString(@"CATransaction");
+     if(transaction) {
+      ((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"begin"));
+      ((void(*)(id,SEL,BOOL))objc_msgSend)(transaction,NSSelectorFromString(@"setDisableActions:"),YES);
+     }
+     ((void(*)(id,SEL,CGRect))objc_msgSend)(root,NSSelectorFromString(@"setBounds:"),hostBounds);
+     const CGPoint center={hostBounds.size.width/2,hostBounds.size.height/2};
+     ((void(*)(id,SEL,CGPoint))objc_msgSend)(root,NSSelectorFromString(@"setPosition:"),center);
+     if(transaction)((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"commit"));
+     NBLOG(@"native-metal: hosting context resized to {{%g, %g}, {%g, %g}} position %g,%g",
+           hostBounds.origin.x,hostBounds.origin.y,hostBounds.size.width,hostBounds.size.height,center.x,center.y);
+    } @catch(id error) {
+     NBLOG(@"native-metal: hosting context raised %@",error);
+    }
+   });
+   return;
+  }
+  layer=[layer valueForKey:@"superlayer"];
+ }
+}
 // The model layer can be full-screen while the render server still draws an older geometry: an
 // implicit bounds animation that never advances (a compositor animation clock that does not tick)
 // leaves the presentation layer at its start value. SWEETMTL_LAYERS=1 logs the presentation layer
@@ -2675,6 +2751,57 @@ static void snapLayerGeometry(id drawable,uint64_t presentCount) {
  }
  if(transaction) ((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"commit"));
 }
+// The snap above runs on the completion thread. The map view's own layout, which is what gives a
+// remote context its size, runs on the main thread; a bounds change made here may never reach it.
+// SWEETMTL_MAINSNAP=1 repeats the two-phase nudge on the main queue and asks the owning view to
+// lay out, so the map context is rebuilt at the window's 375x812 instead of the launch 44 pt.
+static void mainThreadSnap(id drawable,uint64_t presentCount) {
+ const char *value=getenv("SWEETMTL_MAINSNAP");
+ if(!value || !*value || *value=='0')return;
+ if(presentCount>1)return;
+ static std::atomic<bool> scheduled;
+ if(scheduled.exchange(true))return;
+ id layer=[drawable valueForKey:@"layer"];
+ id mapView=[layer valueForKey:@"superlayer"];
+ if(!mapView)return;
+ NSValue *boundsValue=[mapView valueForKey:@"bounds"];
+ NSValue *positionValue=[mapView valueForKey:@"position"];
+ if(![boundsValue isKindOfClass:[NSValue class]] || ![positionValue isKindOfClass:[NSValue class]])return;
+ CGRect bounds;[boundsValue getValue:&bounds];
+ CGPoint position;[positionValue getValue:&position];
+ if(bounds.size.width<1 || bounds.size.height<1)return;
+ id delegate=[mapView valueForKey:@"delegate"];
+ for(int phase=0;phase<2;phase++) {
+  void (^block)(void)=^{
+   Class transaction=NSClassFromString(@"CATransaction");
+   if(transaction) {
+    ((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"begin"));
+    ((void(*)(id,SEL,BOOL))objc_msgSend)(transaction,NSSelectorFromString(@"setDisableActions:"),YES);
+   }
+   CGRect target=bounds;CGPoint targetPosition=position;
+   if(phase==0){target.size.width-=8;target.size.height-=8;targetPosition.x+=4;targetPosition.y+=4;}
+   ((void(*)(id,SEL,CGRect))objc_msgSend)(mapView,NSSelectorFromString(@"setBounds:"),target);
+   ((void(*)(id,SEL,CGPoint))objc_msgSend)(mapView,NSSelectorFromString(@"setPosition:"),targetPosition);
+   id targets[2]={mapView,delegate};
+   for(unsigned i=0;i<2;i++) {
+    id targetView=targets[i];
+    if(!targetView)continue;
+    if([targetView respondsToSelector:NSSelectorFromString(@"setNeedsLayout")])
+     ((void(*)(id,SEL))objc_msgSend)(targetView,NSSelectorFromString(@"setNeedsLayout"));
+    if([targetView respondsToSelector:NSSelectorFromString(@"layoutIfNeeded")])
+     ((void(*)(id,SEL))objc_msgSend)(targetView,NSSelectorFromString(@"layoutIfNeeded"));
+   }
+   if(transaction)((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"commit"));
+   NBLOG(@"native-metal: main snap phase %d %@ bounds {{%g, %g}, {%g, %g}} position %g,%g",phase,
+         NSStringFromClass([mapView class]),target.origin.x,target.origin.y,target.size.width,target.size.height,
+         targetPosition.x,targetPosition.y);
+  };
+  // A render-server commit has to land between the two phases; the main queue may otherwise run
+  // both blocks in one turn, which Core Animation coalesces back to the value it already has.
+  if(phase==0)dispatch_async(dispatch_get_main_queue(),block);
+  else dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(100*NSEC_PER_MSEC)),dispatch_get_main_queue(),block);
+ }
+}
 // The map's MetalLayer sits in a VKMapView with a near-black background and a full-screen
 // CABackingStore. SWEETMTL_CLEARBG=1 clears the background (2 also drops the contents) so the
 // drawable is not hidden behind its own superlayer; SWEETMTL_Z=1 lifts the map layer instead.
@@ -2771,7 +2898,7 @@ static void presentDrawableDirect(id drawable,const char *kind,void (^present)(v
  const uint32_t resolved=gLastResolveSurface.load();
  const BOOL main=[NSThread isMainThread];
  const PresentMode mode=presentModeForDrawable(drawable);
- if(presentCount==0){logDrawableLayer(drawable);logLayerChain(drawable);logAppWindows();logBackingStore(drawable);logLayerPresentation(drawable);}
+ if(presentCount==0){logDrawableLayer(drawable);logLayerChain(drawable);logAppWindows();logBackingStore(drawable);logHostingContext(drawable);logLayerPresentation(drawable);}
  else if(presentCount<600 ? presentCount%30==29 : presentCount%600==599)logLayerPresentation(drawable);
  // Launch animations can be added after the first frame; keep clearing them for the first few
  // seconds so the test does not depend on when the map view's expansion animation was installed.
@@ -2790,6 +2917,7 @@ static void presentDrawableDirect(id drawable,const char *kind,void (^present)(v
   const uint64_t phase=presentCount%(uint64_t)snapEvery;
   if(phase<2)snapLayerGeometry(drawable,phase);
  } else if(presentCount<2)snapLayerGeometry(drawable,presentCount);
+ mainThreadSnap(drawable,presentCount);
  if(presentCount<5 || presentCount%300==299)logDrawableLayer(drawable);
  NBCommandBuffer *commandBuffer=surface?surfaceCommand(surface):nil;
  const char *placement=mode==PresentWait?"waited on the app's thread":commandBuffer?"deferred to completion":"immediate";
