@@ -5,6 +5,56 @@ Last updated **2026-11-28** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: the filesystem was full; the new diagnostics load and the app tree is clean (2026-11-28)
+
+- **`d4b840d` installed (2026-11-28).** `SweetMetal2` `9e5e8b39...` (21,637,440 bytes),
+  dylib `9383a286...` (17,294,896 bytes), `CodeResources` `ab18381a...` (2,042 bytes),
+  Info.plist unchanged `82f7230b...`; all four pulled back and matched. The build adds the
+  every-depth sibling dump, `logAppWindows`, `SWEETMTL_MAPVERT=1` and
+  `SWEETMTL_COMPOSITOR_ONLYMAP=1`.
+- **The 16 GiB data partition was 100% full.** After the install, `mtl2.log` stayed 0 bytes,
+  `m2v-cache/*/pipelines.log` stopped at pre-install mtimes, SpringBoard crash-looped (PIDs
+  2852/2861/2866/2872/2879/2885), `openapp` returned XPC errors, and Maps logged
+  `Failed to write`/`NSPOSIXErrorDomain Code=28` (ENOSPC). `/bin/df -h` showed
+  `/dev/ufsroot0 16Gi 16Gi 0Bi 100%`. The accumulated install backups were the cause:
+  `/var/local/bin` 754 MiB (old `SweetMetal2.*` and `libvulkan_freedreno.*`), the bundle
+  354.5 MiB, and `/var/local` display dumps 419.9 MiB.
+- **Fix: truncate backups in place with `scp0`.** Kept `SweetMetal2.before-414a82ea` and
+  `libvulkan_freedreno.before-36ccfec2` (the `e315cdc` pair) and the active files; truncated
+  36 old files in `/var/local/bin` and 17 in the bundle. Free space went 0 -> 662 MiB ->
+  939 MiB. Old `display-*.raw` dumps and `drawable.raw` were then truncated to 0 bytes (the
+  files stay, so the dumper can still write them).
+- **The new build is healthy once there is space.** After `backboardd` 3259 / `SpringBoard`
+  3261 came up, `mtl2.log` logged the env, `device Turnip Adreno (TM) 640`, and display
+  surfaces 161/162/169. The empty log was disk-full, not a bad artifact.
+- **The app tree has no cover.** Maps 3322 (launch, no touch): key window
+  `EventSourceWindow` 375x812; `UIWindowLayer` 375x812; the whole chain is 375x812 at every
+  depth. Siblings: depth 3 index 1 is an empty 268435456x268435456 `CALayer`; depth 5 index
+  3 is the 375x44 black status-bar layer; no sibling with map contents sits above the map.
+- **The compositor has the app's map.** It imports surface 177 with mean `68.2 48.5 40.4`
+  (map-like, dim) and traces a full-screen `tex 177` draw, scissor `0,0 1125x2436`. A
+  separate 1125x132 no-texture quad is the status bar, not the map. At launch (alert still
+  up, no touch) display 161/162 are top-132 blue `36.6 60.2 132.1`, rows 132+ dark/black;
+  the app drawable 177 is a dim map. The `surfaceLooksLikeMap` threshold is red > 80, so
+  `MAPVERT`/`ONLYMAP` will not catch this dim launch map; after Allow/pan the live map is
+  ~126 red and will be caught.
+- **Next: interactive `ONLYMAP` run.** Charge the phone (14%, `IsCharging=No`) and cold boot
+  it (touch needs a full power-off). Then set `COMPOSITOR_ONLYMAP=1`, truncate the log,
+  launch Maps twice, tap `Allow While Using App`, pan, and pull the log plus the display
+  dumps. A full-screen map means a later non-map draw covers the map; a 132-px strip means
+  the map quad itself is clipped.
+- **Phone went offline after the MAPVERT pull (2026-11-28).** The cleanup command (kill
+  Maps, truncate the old display dumps, truncate `drawable.raw` and `mtl2.log`, read `df`
+  and the battery) was interrupted, then `ssh` reported `Host is down`. Battery was 14%
+  with `ExternalConnected=Yes`, `IsCharging=No`, so a low-battery shutdown is the likely
+  cause. The last confirmed state: Maps 3322, `backboardd` 3259, `SpringBoard` 3261,
+  display surfaces 161/162/169, `/var/local/mtl2.log` 119,605 bytes, 939 MiB free. The
+  cleanup may have truncated some display dumps before the shutdown; on the next boot run
+  `/bin/df -h` first and re-check the dumps.
+- **Next boot checklist.** Charge with a wall charger (the PC port reports
+  `IsCharging=No`), cold boot, join Wi-Fi manually in Settings, then run `/bin/df -h`,
+  `psx`, and `lsdir /var/local` before the ONLYMAP run. Do not reinstall the build.
+
 ### Maps: app-side snaps cannot move the render server's 44-pt layer (2026-11-28)
 
 - **`e315cdc` installed (2026-11-28).** `SweetMetal2` `414a82ea...` (21,637,504 bytes),
