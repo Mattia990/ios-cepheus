@@ -2557,15 +2557,92 @@ static void logBackingStore(id drawable) {
 // class chain and the context root, and with SWEETMTL_CONTEXTFIX=1 resize a 44 pt root to the
 // host bounds. The app-side snap walks only the local superlayer chain, so it never sees this.
 static void logHostingContextLayer(id layer,unsigned depth) {
- if(!layer || depth>6)return;
+ if(!layer || depth>10)return;
  NSArray *sublayers=[layer valueForKey:@"sublayers"];
- NBLOG(@"native-metal: hosting context layer %u %@ bounds %@ frame %@ position %@ contentsScale %@ masks %@ hidden %@ opacity %@ contents %@ sublayers %lu",
+ NBLOG(@"native-metal: hosting context layer %u %@ bounds %@ frame %@ position %@ contentsScale %@ masks %@ hidden %@ opacity %@ bg %@ opaque %@ contents %@ sublayers %lu",
        depth,NSStringFromClass([layer class]),layerValue(layer,@"bounds"),layerValue(layer,@"frame"),
        layerValue(layer,@"position"),layerValue(layer,@"contentsScale"),layerValue(layer,@"masksToBounds"),
-       layerValue(layer,@"hidden"),layerValue(layer,@"opacity"),layerContents(layer),
+       layerValue(layer,@"hidden"),layerValue(layer,@"opacity"),layerValue(layer,@"backgroundColor"),
+       layerValue(layer,@"opaque"),layerContents(layer),
        (unsigned long)([sublayers isKindOfClass:[NSArray class]]?sublayers.count:0));
  if(![sublayers isKindOfClass:[NSArray class]])return;
  for(NSUInteger i=0;i<sublayers.count && i<8;i++)logHostingContextLayer(sublayers[i],depth+1);
+}
+// The context root can be full-screen while the map layer inside it is still the 44 pt launch
+// rect. The app-side snap only walks the app's own superlayer chain, so it never reaches that
+// remote layer. Walk the context tree and, with SWEETMTL_CONTEXTFIX=2, resize small map-like
+// layers to the host bounds.
+static void fixHostingContextLayer(id layer,unsigned depth,CGRect hostBounds) {
+ if(!layer || depth>10)return;
+ NSArray *sublayers=[layer valueForKey:@"sublayers"];
+ NSValue *boundsValue=[layer valueForKey:@"bounds"];
+ CGRect bounds={{0,0},{0,0}};
+ const bool hasBounds=[boundsValue isKindOfClass:[NSValue class]];
+ if(hasBounds)[boundsValue getValue:&bounds];
+ id contents=[layer valueForKey:@"contents"];
+ NSString *contentsName=contents?NSStringFromClass([contents class]):@"";
+ NSString *className=NSStringFromClass([layer class]);
+ const bool mapLike=[contentsName rangeOfString:@"ImageQueue"].location!=NSNotFound ||
+                    [className rangeOfString:@"Metal"].location!=NSNotFound;
+ const bool statusBar=[className rangeOfString:@"StatusBar"].location!=NSNotFound;
+ if(hasBounds && bounds.size.width>100 && bounds.size.height>0 && bounds.size.height<100) {
+  if(mapLike && !statusBar) {
+   Class transaction=NSClassFromString(@"CATransaction");
+   if(transaction) {
+    ((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"begin"));
+    ((void(*)(id,SEL,BOOL))objc_msgSend)(transaction,NSSelectorFromString(@"setDisableActions:"),YES);
+   }
+   ((void(*)(id,SEL,CGRect))objc_msgSend)(layer,NSSelectorFromString(@"setBounds:"),hostBounds);
+   const CGPoint center={hostBounds.size.width/2,hostBounds.size.height/2};
+   ((void(*)(id,SEL,CGPoint))objc_msgSend)(layer,NSSelectorFromString(@"setPosition:"),center);
+   if(transaction)((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"commit"));
+   NBLOG(@"native-metal: context fix depth %u %@ bounds {{%g, %g}, {%g, %g}} -> {{%g, %g}, {%g, %g}} contents %@",
+         depth,className,bounds.origin.x,bounds.origin.y,bounds.size.width,bounds.size.height,
+         hostBounds.origin.x,hostBounds.origin.y,hostBounds.size.width,hostBounds.size.height,contentsName);
+  } else {
+   NBLOG(@"native-metal: context small depth %u %@ bounds {{%g, %g}, {%g, %g}} masks %@ bg %@ contents %@",
+         depth,className,bounds.origin.x,bounds.origin.y,bounds.size.width,bounds.size.height,
+         layerValue(layer,@"masksToBounds"),layerValue(layer,@"backgroundColor"),contentsName);
+  }
+ }
+ if([sublayers isKindOfClass:[NSArray class]]) {
+  for(NSUInteger i=0;i<sublayers.count && i<16;i++)fixHostingContextLayer(sublayers[i],depth+1,hostBounds);
+ }
+}
+static void fixHostingContext(id drawable) {
+ const char *value=getenv("SWEETMTL_CONTEXTFIX");
+ if(!value || strcmp(value,"2")!=0)return;
+ id layer=[drawable valueForKey:@"layer"];
+ for(unsigned depth=0;depth<8 && layer;depth++) {
+  NSString *name=NSStringFromClass([layer class]);
+  if([name rangeOfString:@"Hosting"].location==NSNotFound) {
+   layer=[layer valueForKey:@"superlayer"];
+   continue;
+  }
+  if(![layer respondsToSelector:NSSelectorFromString(@"context")])return;
+  id context=[layer valueForKey:@"context"];
+  if(!context)return;
+  id root=nil;
+  const char *rootKeys[]={"layer","_layer","rootLayer","_rootLayer","hostLayer","root"};
+  for(unsigned i=0;i<sizeof(rootKeys)/sizeof(rootKeys[0]);i++) {
+   NSString *key=[NSString stringWithUTF8String:rootKeys[i]];
+   if(![context respondsToSelector:NSSelectorFromString(key)])continue;
+   id candidate=[context valueForKey:key];
+   if(!candidate)continue;
+   NSValue *candidateBoundsValue=[candidate respondsToSelector:NSSelectorFromString(@"bounds")]?[candidate valueForKey:@"bounds"]:nil;
+   if(!root)root=candidate;
+   if([candidateBoundsValue isKindOfClass:[NSValue class]]) {
+    CGRect candidateBounds;[candidateBoundsValue getValue:&candidateBounds];
+    if(candidateBounds.size.height>0 && candidateBounds.size.height<100)root=candidate;
+   }
+  }
+  if(!root)return;
+  NSValue *hostBoundsValue=[layer valueForKey:@"bounds"];
+  if(![hostBoundsValue isKindOfClass:[NSValue class]])return;
+  CGRect hostBounds;[hostBoundsValue getValue:&hostBounds];
+  fixHostingContextLayer(root,0,hostBounds);
+  return;
+ }
 }
 // The hosting layer is a private MapKit class, so the property that names the remote context is not
 // documented. Log the class's own ivars and the methods whose names mention the context or geometry;
@@ -2958,6 +3035,7 @@ static void presentDrawableDirect(id drawable,const char *kind,void (^present)(v
  const uint32_t resolved=gLastResolveSurface.load();
  const BOOL main=[NSThread isMainThread];
  const PresentMode mode=presentModeForDrawable(drawable);
+ if(presentCount<8)fixHostingContext(drawable);
  if(presentCount==0){logDrawableLayer(drawable);logLayerChain(drawable);logAppWindows();logBackingStore(drawable);logHostingContext(drawable);logLayerPresentation(drawable);}
  else if(presentCount<600 ? presentCount%30==29 : presentCount%600==599)logLayerPresentation(drawable);
  // Launch animations can be added after the first frame; keep clearing them for the first few
