@@ -17,6 +17,7 @@
 #include <mutex>
 #include <pthread.h>
 #include <string>
+#include <string.h>
 #include <unordered_map>
 #include <vector>
 #include <sys/mman.h>
@@ -2566,6 +2567,40 @@ static void logHostingContextLayer(id layer,unsigned depth) {
  if(![sublayers isKindOfClass:[NSArray class]])return;
  for(NSUInteger i=0;i<sublayers.count && i<8;i++)logHostingContextLayer(sublayers[i],depth+1);
 }
+// The hosting layer is a private MapKit class, so the property that names the remote context is not
+// documented. Log the class's own ivars and the methods whose names mention the context or geometry;
+// this is read-only and tells the next build where to look if the context has no root layer.
+static void logHostingLayerInternals(id layer) {
+ unsigned count=0;
+ Ivar *ivars=class_copyIvarList([layer class],&count);
+ NBLOG(@"native-metal: hosting ivars %u",count);
+ for(unsigned i=0;i<count && i<40;i++) {
+  const char *name=ivar_getName(ivars[i]);
+  const char *type=ivar_getTypeEncoding(ivars[i]);
+  if(!name)continue;
+  const char kind=type?type[0]:'?';
+  if(kind=='@'||kind=='c'||kind=='i'||kind=='I'||kind=='s'||kind=='S'||kind=='l'||kind=='L'||
+     kind=='q'||kind=='Q'||kind=='B'||kind=='f'||kind=='d') {
+   id value=nil;
+   @try { value=[layer valueForKey:[NSString stringWithUTF8String:name]]; } @catch(id error) { value=nil; }
+   NBLOG(@"native-metal: hosting ivar %s type %s value %@",name,type?type:"?",value?value:@"nil");
+  } else {
+   NBLOG(@"native-metal: hosting ivar %s type %s value <not read>",name,type?type:"?");
+  }
+ }
+ free(ivars);
+ count=0;
+ Method *methods=class_copyMethodList([layer class],&count);
+ NBLOG(@"native-metal: hosting methods %u",count);
+ for(unsigned i=0;i<count && i<80;i++) {
+  const char *name=sel_getName(method_getName(methods[i]));
+  if(!name)continue;
+  if(strstr(name,"context")||strstr(name,"host")||strstr(name,"layer")||strstr(name,"bounds")||
+     strstr(name,"frame")||strstr(name,"size")||strstr(name,"geometry"))
+   NBLOG(@"native-metal: hosting method %s",name);
+ }
+ free(methods);
+}
 static void logHostingContext(id drawable) {
  const char *value=getenv("SWEETMTL_INTROSPECT");
  if(!value || !*value || *value=='0')return;
@@ -2577,22 +2612,36 @@ static void logHostingContext(id drawable) {
    static std::once_flag once;
    std::call_once(once,[layer,name,depth]{
     const bool hasContextId=[layer respondsToSelector:NSSelectorFromString(@"contextId")];
+    const bool hasContext=[layer respondsToSelector:NSSelectorFromString(@"context")];
+    id contextObject=hasContext?[layer valueForKey:@"context"]:nil;
     NBLOG(@"native-metal: hosting layer %@ at depth %u contextId %@ context %@",name,depth,
           hasContextId?layerValue(layer,@"contextId"):@"?",
-          [layer respondsToSelector:NSSelectorFromString(@"context")]?layerValue(layer,@"context"):@"?");
+          hasContext?contextObject:@"?");
     for(Class cls=[layer class];cls;cls=class_getSuperclass(cls))
      NBLOG(@"native-metal: hosting class %@",NSStringFromClass(cls));
-    if(!hasContextId)return;
+    logHostingLayerInternals(layer);
+    if(!hasContextId && !contextObject)return;
     @try {
-     const unsigned int contextId=[[layer valueForKey:@"contextId"] unsignedIntValue];
-     if(!contextId)return;
-     Class contextClass=NSClassFromString(@"CAContext");
-     if(!contextClass || ![contextClass respondsToSelector:NSSelectorFromString(@"contextWithId:")])return;
-     id context=((id(*)(id,SEL,unsigned int))objc_msgSend)(contextClass,NSSelectorFromString(@"contextWithId:"),contextId);
-     NBLOG(@"native-metal: hosting context id %u object %@",contextId,context?NSStringFromClass([context class]):@"nil");
+     id context=contextObject;
+     if(!context && hasContextId) {
+      const unsigned int contextId=[[layer valueForKey:@"contextId"] unsignedIntValue];
+      if(!contextId)return;
+      Class contextClass=NSClassFromString(@"CAContext");
+      if(!contextClass || ![contextClass respondsToSelector:NSSelectorFromString(@"contextWithId:")])return;
+      context=((id(*)(id,SEL,unsigned int))objc_msgSend)(contextClass,NSSelectorFromString(@"contextWithId:"),contextId);
+      NBLOG(@"native-metal: hosting context id %u object %@",contextId,context?NSStringFromClass([context class]):@"nil");
+     }
      if(!context)return;
-     id root=[context respondsToSelector:NSSelectorFromString(@"layer")]?[context valueForKey:@"layer"]:nil;
-     NBLOG(@"native-metal: hosting context root %@",root?NSStringFromClass([root class]):@"nil");
+     NBLOG(@"native-metal: hosting context %@ id %@ slot %@ valid %@ description %@",
+           NSStringFromClass([context class]),layerValue(context,@"contextId"),layerValue(context,@"slotId"),
+           layerValue(context,@"valid"),context);
+     id root=nil;
+     const char *rootKeys[]={"layer","rootLayer","root"};
+     for(unsigned i=0;i<sizeof(rootKeys)/sizeof(rootKeys[0]) && !root;i++) {
+      NSString *key=[NSString stringWithUTF8String:rootKeys[i]];
+      if([context respondsToSelector:NSSelectorFromString(key)])root=[context valueForKey:key];
+     }
+     NBLOG(@"native-metal: hosting context root %@ same-as-host %d",root?NSStringFromClass([root class]):@"nil",root==layer);
      if(!root)return;
      logHostingContextLayer(root,0);
      const char *fix=getenv("SWEETMTL_CONTEXTFIX");
