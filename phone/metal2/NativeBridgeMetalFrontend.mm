@@ -2643,7 +2643,8 @@ static void logHostingContext(id drawable) {
       id candidate=[context valueForKey:key];
       if(!candidate)continue;
       NSValue *boundsValue=[candidate respondsToSelector:NSSelectorFromString(@"bounds")]?[candidate valueForKey:@"bounds"]:nil;
-      CGRect bounds=CGRectZero;
+      // CGRectZero is not visible through this file's includes; use a literal zero rect.
+      CGRect bounds={{0,0},{0,0}};
       const bool hasBounds=[boundsValue isKindOfClass:[NSValue class]];
       if(hasBounds)[boundsValue getValue:&bounds];
       NBLOG(@"native-metal: hosting context candidate %s %@ bounds {{%g, %g}, {%g, %g}} same-as-host %d",
