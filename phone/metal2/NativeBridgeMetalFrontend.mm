@@ -2636,10 +2636,20 @@ static void logHostingContext(id drawable) {
            NSStringFromClass([context class]),layerValue(context,@"contextId"),layerValue(context,@"slotId"),
            layerValue(context,@"valid"),context);
      id root=nil;
-     const char *rootKeys[]={"layer","rootLayer","root"};
-     for(unsigned i=0;i<sizeof(rootKeys)/sizeof(rootKeys[0]) && !root;i++) {
+     const char *rootKeys[]={"layer","_layer","rootLayer","_rootLayer","hostLayer","root"};
+     for(unsigned i=0;i<sizeof(rootKeys)/sizeof(rootKeys[0]);i++) {
       NSString *key=[NSString stringWithUTF8String:rootKeys[i]];
-      if([context respondsToSelector:NSSelectorFromString(key)])root=[context valueForKey:key];
+      if(![context respondsToSelector:NSSelectorFromString(key)])continue;
+      id candidate=[context valueForKey:key];
+      if(!candidate)continue;
+      NSValue *boundsValue=[candidate respondsToSelector:NSSelectorFromString(@"bounds")]?[candidate valueForKey:@"bounds"]:nil;
+      CGRect bounds=CGRectZero;
+      const bool hasBounds=[boundsValue isKindOfClass:[NSValue class]];
+      if(hasBounds)[boundsValue getValue:&bounds];
+      NBLOG(@"native-metal: hosting context candidate %s %@ bounds {{%g, %g}, {%g, %g}} same-as-host %d",
+            rootKeys[i],NSStringFromClass([candidate class]),bounds.origin.x,bounds.origin.y,bounds.size.width,bounds.size.height,candidate==layer);
+      if(!root)root=candidate;
+      if(hasBounds && bounds.size.height>0 && bounds.size.height<100)root=candidate;
      }
      NBLOG(@"native-metal: hosting context root %@ same-as-host %d",root?NSStringFromClass([root class]):@"nil",root==layer);
      if(!root)return;
