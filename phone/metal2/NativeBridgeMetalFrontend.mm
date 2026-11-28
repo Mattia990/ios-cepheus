@@ -922,6 +922,25 @@ static bool surfaceLooksLikeMap(IOSurfaceRef surface) {
  if(!surface || !surfaceMean(surface,mean))return false;
  return mean[0]>80.0;
 }
+// SWEETMTL_COMPOSITOR_ONLYMAP=1 encodes only the compositor draws that bind a map-like texture.
+// The pass is forced to clear, so the display target shows exactly the map quad: full-screen if
+// the render server has the layer at 375x812, the 132-px strip if its copy is still 44 pt.
+static bool compositorOnlyMap(void) {
+ static int enabled=-1;
+ if(enabled<0){const char *value=getenv("SWEETMTL_COMPOSITOR_ONLYMAP");enabled=value && *value && *value!='0';}
+ return enabled!=0;
+}
+static bool compositorMapTextureBound(void) {
+ for(unsigned i=0;i<8;i++) {
+  NBTexture *candidate=gCompositorDrawTextures[i];
+  if(candidate && candidate.surface) {
+   IOSurfaceRef surface=candidate.surface;
+   if(IOSurfaceGetWidth(surface)==1125 && IOSurfaceGetHeight(surface)==2436 &&
+      surfaceLooksLikeMap(surface))return true;
+  }
+ }
+ return false;
+}
 // The map draw's scissor is full-screen, so the strip has to come from the quad or from a later
 // draw. Dump the index buffer and every vertex-buffer binding current at the map draw, plus the
 // sampled map surface itself: the quad, the transform and the exact frame the compositor read.
@@ -985,6 +1004,7 @@ static void dumpCompositorMapGeometry(NBTexture *texture,unsigned slot) {
         wrote,(unsigned long)bytes);
  }
 }
+static void logCompositorTrace(const char *kind,unsigned long count,long baseVertex);
 static void logCompositorMapsDraw(const char *kind,unsigned long count) {
  if(!compositorLogging() || !gCompositorMapsImported.load())return;
  NBTexture *bound=nil;unsigned slot=0;
@@ -1006,6 +1026,13 @@ static void logCompositorMapsDraw(const char *kind,unsigned long count) {
         (unsigned long long)r.width,(unsigned long long)r.height,v.originX,v.originY,v.width,v.height);
  }
  if(gCompositorGeometryDumps.load()<4)dumpCompositorMapGeometry(bound,slot);
+ // The map draw itself is usually not one of the sampled traces, so its quad is never logged.
+ // SWEETMTL_MAPVERT=1 dumps the first 32 floats the vertex shader reads for the map draws.
+ const char *mapVert=getenv("SWEETMTL_MAPVERT");
+ if((mapVert && *mapVert && *mapVert!='0') || compositorOnlyMap()) {
+  static std::atomic<uint64_t> mapVertLogs;
+  if(mapVertLogs.fetch_add(1)<8)logCompositorTrace("map",count,0);
+ }
 }
 // What the compositor's shader samples at the map draw: the app drawable if the layer's contents
 // reached it, something else if the layer tree points elsewhere. The file is pre-created.
@@ -1186,6 +1213,7 @@ static void logCompositorTrace(const char *kind,unsigned long count,long baseVer
 }
 - (void)drawPrimitives:(MTLPrimitiveType)t vertexStart:(NSUInteger)s vertexCount:(NSUInteger)n instanceCount:(NSUInteger)i baseInstance:(NSUInteger)b {
  gDraws++;self.commandBuffer->encodedWork.draws++;
+ if(self.compositor && compositorOnlyMap() && !compositorMapTextureBound())return;
  if(self.compositor && compositorLogging() && gCompositorMapsImported.load() && gCompositorDrawLogs++<16)
   NBLOG(@"native-metal: compositor draw type %lu vertices %lu..%lu instances %lu",(unsigned long)t,(unsigned long)s,(unsigned long)n,(unsigned long)i);
  if(self.compositor)logCompositorMapsDraw("primitives",(unsigned long)n);
@@ -1206,6 +1234,7 @@ static void logCompositorTrace(const char *kind,unsigned long count,long baseVer
  if(![(id)b isKindOfClass:[NBBuffer class]]){[self.commandBuffer refuse:@"foreign index buffer"];return;}
  [self.commandBuffer.resourceOwners addObject:b];
  gDraws++;self.commandBuffer->encodedWork.draws++;
+ if(self.compositor && compositorOnlyMap() && !compositorMapTextureBound())return;
  if(self.compositor) {
   gCompositorIndexBuffer=(NBBuffer *)b;
   gCompositorIndexOffset=o;
@@ -1391,6 +1420,10 @@ static void scheduled(void *context);
   MTLRenderPassColorAttachmentDescriptor *c=d.colorAttachments[i];
   if(!attachment(c,pass.colors[i])){[self refuse:@"foreign color attachment"];return nil;}
   pass.colors[i].clear[0]=c.clearColor.red;pass.colors[i].clear[1]=c.clearColor.green;pass.colors[i].clear[2]=c.clearColor.blue;pass.colors[i].clear[3]=c.clearColor.alpha;
+ }
+ if(compositorPass && compositorOnlyMap()) {
+  pass.colors[0].load=MTLLoadActionClear;
+  pass.colors[0].clear[0]=0;pass.colors[0].clear[1]=0;pass.colors[0].clear[2]=0;pass.colors[0].clear[3]=1;
  }
  if(!attachment(d.depthAttachment,pass.depth) || !attachment(d.stencilAttachment,pass.stencil)){[self refuse:@"foreign depth/stencil attachment"];return nil;}
  pass.depth.clear[0]=d.depthAttachment.clearDepth;pass.stencil.clear[0]=d.stencilAttachment.clearStencil;
@@ -2443,23 +2476,47 @@ static void logLayerChain(id drawable) {
         layerValue(layer,@"masksToBounds"),layerColor(layer),layerContents(layer));
   id mask=[layer valueForKey:@"mask"];
   if(mask) NBLOG(@"native-metal: layer mask %u %@ bounds %@",depth,NSStringFromClass([mask class]),layerValue(mask,@"bounds"));
-  // Siblings drawn after the MetalLayer hide it even when its own surface is correct.
-  if(depth==0) {
-   id superlayer=[layer valueForKey:@"superlayer"];
-   NSArray *sublayers=[superlayer valueForKey:@"sublayers"];
-   if([sublayers isKindOfClass:[NSArray class]]) {
-    const NSUInteger index=[sublayers indexOfObjectIdenticalTo:layer];
-    NBLOG(@"native-metal: layer siblings superlayer %@ index %lu count %lu",NSStringFromClass([superlayer class]),
-          (unsigned long)index,(unsigned long)sublayers.count);
-    for(NSUInteger i=0;i<sublayers.count && i<12;i++) {
-     id sibling=sublayers[i];
-     NBLOG(@"native-metal: layer sibling %lu %@ bounds %@ hidden %@ opacity %@ bg %@ contents %@",
-           (unsigned long)i,NSStringFromClass([sibling class]),layerValue(sibling,@"bounds"),
-           layerValue(sibling,@"hidden"),layerValue(sibling,@"opacity"),layerColor(sibling),layerContents(sibling));
-    }
+  // Siblings drawn after the MetalLayer hide it even when its own surface is correct. Log them
+  // at every depth: the cover can be a sibling of any ancestor, not only of the MetalLayer.
+  id superlayer=[layer valueForKey:@"superlayer"];
+  NSArray *sublayers=[superlayer valueForKey:@"sublayers"];
+  if([sublayers isKindOfClass:[NSArray class]]) {
+   const NSUInteger index=[sublayers indexOfObjectIdenticalTo:layer];
+   NBLOG(@"native-metal: layer siblings depth %u superlayer %@ index %lu count %lu",depth,
+         NSStringFromClass([superlayer class]),(unsigned long)index,(unsigned long)sublayers.count);
+   for(NSUInteger i=0;i<sublayers.count && i<12;i++) {
+    id sibling=sublayers[i];
+    NBLOG(@"native-metal: layer sibling depth %u %lu %@ frame %@ bounds %@ position %@ z %@ hidden %@ opacity %@ masks %@ bg %@ contents %@",
+          depth,(unsigned long)i,NSStringFromClass([sibling class]),layerValue(sibling,@"frame"),
+          layerValue(sibling,@"bounds"),layerValue(sibling,@"position"),layerValue(sibling,@"zPosition"),
+          layerValue(sibling,@"hidden"),layerValue(sibling,@"opacity"),layerValue(sibling,@"masksToBounds"),
+          layerColor(sibling),layerContents(sibling));
    }
   }
-  layer=[layer valueForKey:@"superlayer"];
+  layer=superlayer;
+ }
+}
+static void logAppWindows(void) {
+ Class appClass=NSClassFromString(@"UIApplication");
+ if(!appClass)return;
+ id app=((id(*)(id,SEL))objc_msgSend)(appClass,NSSelectorFromString(@"sharedApplication"));
+ if(!app)return;
+ id keyWindow=((id(*)(id,SEL))objc_msgSend)(app,NSSelectorFromString(@"keyWindow"));
+ NBLOG(@"native-metal: app keyWindow %@",keyWindow?NSStringFromClass([keyWindow class]):@"none");
+ NSArray *windows=[app valueForKey:@"windows"];
+ if(![windows isKindOfClass:[NSArray class]])return;
+ NBLOG(@"native-metal: app windows count %lu",(unsigned long)windows.count);
+ for(NSUInteger i=0;i<windows.count && i<8;i++) {
+  id window=windows[i];
+  id rootVC=((id(*)(id,SEL))objc_msgSend)(window,NSSelectorFromString(@"rootViewController"));
+  id layer=[window valueForKey:@"layer"];
+  NBLOG(@"native-metal: app window %lu %@ frame %@ bounds %@ hidden %@ alpha %@ level %@ rootVC %@ layer %@ frame %@ bounds %@ hidden %@ opacity %@ masks %@ bg %@ contents %@ sublayers %lu",
+        (unsigned long)i,NSStringFromClass([window class]),[window valueForKey:@"frame"],[window valueForKey:@"bounds"],
+        [window valueForKey:@"hidden"],[window valueForKey:@"alpha"],[window valueForKey:@"windowLevel"],
+        rootVC?NSStringFromClass([rootVC class]):@"none",layer?NSStringFromClass([layer class]):@"none",
+        layerValue(layer,@"frame"),layerValue(layer,@"bounds"),layerValue(layer,@"hidden"),
+        layerValue(layer,@"opacity"),layerValue(layer,@"masksToBounds"),layerColor(layer),layerContents(layer),
+        (unsigned long)[[layer valueForKey:@"sublayers"] count]);
  }
 }
 // The map's MetalLayer sits in a VKMapView whose own contents is a full-screen CABackingStore.
@@ -2714,7 +2771,7 @@ static void presentDrawableDirect(id drawable,const char *kind,void (^present)(v
  const uint32_t resolved=gLastResolveSurface.load();
  const BOOL main=[NSThread isMainThread];
  const PresentMode mode=presentModeForDrawable(drawable);
- if(presentCount==0){logDrawableLayer(drawable);logLayerChain(drawable);logBackingStore(drawable);logLayerPresentation(drawable);}
+ if(presentCount==0){logDrawableLayer(drawable);logLayerChain(drawable);logAppWindows();logBackingStore(drawable);logLayerPresentation(drawable);}
  else if(presentCount<600 ? presentCount%30==29 : presentCount%600==599)logLayerPresentation(drawable);
  // Launch animations can be added after the first frame; keep clearing them for the first few
  // seconds so the test does not depend on when the map view's expansion animation was installed.

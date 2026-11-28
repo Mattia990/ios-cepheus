@@ -5,41 +5,36 @@ Last updated **2026-11-28** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
-### Maps: immediate present keeps the app alive; the strip is the render server's 44 pt layer (2026-11-28)
+### Maps: app-side snaps cannot move the render server's 44-pt layer (2026-11-28)
 
-- **PRESENT=immediate test (`8b45e0a`, env-only).** `PRESENT=immediate`, `TX=0`,
-  `COMPOSITOR=0`, `COMPDUMP=0`, `CLEARBG=2`, `SNAP=1`, `KILLANIM=0`, `DUMP_DISPLAY=1`,
-  `DUMP_DRAWABLE=1`; Maps 3385. The app does not block: `S c2114/0 d2114 p96 ...`, and it
-  presents at least 300 frames (surfaces 160-164 recycled). The `PRESENT=wait` stall is
-  the wait itself, not a dead GPU.
-- **The strip is still the 132-px (44 pt) map layer.** Display 140/141 are the map strip
-  over black; the app's late drawable (id 164, commit 959) is a full map (`mean
-  120.0 69.4 33.2`, nonblack 43005/43005). The app's layer chain is 375x812 at present 0
-  (model and presentation, `animations none`), so the render server's copy is the stale
-  44 pt one. The map is full-screen until the location alert, then reverts to the strip.
-- **`3617792` installed (2026-11-28).** `SweetMetal2` `288de967...` (21,637,440 bytes),
-  dylib `9f7ea890...` (17,294,896 bytes), `CodeResources` `d06abe00...` (2,042 bytes),
-  Info.plist unchanged `82f7230b...`; pull-back matched. `backboardd` 842, `SpringBoard` 844;
-  display surfaces 41/42/49. Env `PRESENT=immediate`, `TX=0`, `SNAP=1`, `KILLGEOM=1`,
-  `SNAPEVERY=0`, `KILLANIM=0`, `CLEARBG=2`, `DUMP_DISPLAY=1`, `DUMP_DRAWABLE=1`.
-- **KILLGEOM=1 does not fix the strip.** Maps 1113 reached commit 1394 after the user tapped
-  “Allow While Using App” and panned. `layer presentation` at present 0/30/60/.../570
-  (20 blocks) is 375x812 for `MetalLayer`, `VKMapView`, `_MKMapLayerHostingLayer` and
-  CALayers 3-5, `animations none`. The app drawable is a full map (`mean 118.3 69.7 30.8`,
-  nonblack 43005/43005). Display 41/42 still show rows 0-131 map, rows 132+ black, bottom
-  sheet dark. The app's model and presentation geometry is correct; the render server's
-  copy is still 44 pt.
-- **The snap misses the clipping layers.** `snapLayerGeometry` walked only layers 0-2.
-  Layers 3 and 4 are `masksToBounds 1`; if the render server kept their 44-pt launch bounds,
-  they clip the map even when layers 0-2 are full-screen. New local build extends the
-  two-phase snap to all 8 chain layers and logs `opaque` and `mask` in the chain.
-- **Test plan.** Push/build/install, restart `backboardd`/`SpringBoard`, pre-create the
-  display dumps for the new surfaces, set `PRESENT=immediate`, `SNAP=1`, `KILLGEOM=1`,
-  `SNAPEVERY=0`, launch Maps, tap Allow, pan. If the strip remains, set `SNAPEVERY=60`
-  (env-only, relaunch Maps).
-- **Phone.** `192.168.1.100`; Maps 1113, `backboardd` 842, `SpringBoard` 844; display
-  surfaces 41/42/49; env currently `PRESENT=immediate`, `TX=0`, `KILLGEOM=1`,
-  `SNAPEVERY=0`.
+- **`e315cdc` installed (2026-11-28).** `SweetMetal2` `414a82ea...` (21,637,504 bytes),
+  dylib `36ccfec2...` (17,294,896 bytes), `CodeResources` `90cf4700...` (2,042 bytes),
+  Info.plist unchanged `82f7230b...`; pull-back matched. `backboardd` 1672, `SpringBoard`
+  1674; display surfaces 88/89/96.
+- **Whole-chain snap does not fix the strip.** `snapLayerGeometry` now walks all 8 layers
+  (0-7), including the `masksToBounds` layers 3-5. Maps 1747: after the user tapped Allow
+  and panned, `layer presentation` was 375x812 for layers 0-5, `animations none`; the app
+  drawable was a full map; display 88/89 still showed rows 0-131 map, rows 132+ black,
+  bottom sheet.
+- **`SNAPEVERY=60` does not fix the strip.** Maps 1880, env `PRESENT=immediate`, `SNAP=1`,
+  `KILLGEOM=1`, `SNAPEVERY=60`, `KILLANIM=0`, `CLEARBG=2`. 29 snap cycles ran (presents
+  0/1, 60/61, ... 1680/1681) during the pan; 22 presentation blocks up to present 1799;
+  all 132 presentation-layer logs are 375x812, `animations none`. After the pan display
+  88/89 are still rows 0-131 map (`mean 103.8 48.6 30.6`), rows 132+ black, bottom sheet
+  dark; the drawable is a full map (`mean 126.2 61.2 32.7`). The user confirmed the map
+  never filled the screen during the pan.
+- **Conclusion.** App-side model/presentation geometry and periodic CA commits cannot move
+  the render server's 44-pt copy. The clip is either in the render server's layer tree (a
+  stale or remote layer) or in the compositor's per-layer quad. The compositor's map draw
+  scissor is full-screen, so the quad or a later draw is the remaining suspect.
+- **Next diagnostic build (local).** (a) `logLayerChain` logs siblings at every depth and
+  `logAppWindows` dumps the app's UIWindow frames/scene; (b) `SWEETMTL_MAPVERT=1` dumps the
+  map draw's own vertex data; (c) `SWEETMTL_COMPOSITOR_ONLYMAP=1` forces the compositor pass
+  to clear and encodes only draws that bind a map-like texture — full-screen output means
+  the map quad is full-screen and something else covers it, the 132-px strip means the
+  layer geometry is the clip.
+- **Phone.** `192.168.1.100`; Maps 1880, `backboardd` 1672, `SpringBoard` 1674; display
+  surfaces 88/89/96; env currently `PRESENT=immediate`, `SNAPEVERY=60`.
 
 ### Maps: the drawable has the map; the compositor's map draw still yields a top strip (2026-11-27)
 
