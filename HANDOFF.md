@@ -45,11 +45,20 @@ Last updated **2026-11-28** (newest work first under "Start here"). Read this fi
   375x812, test `MAINSNAP=1`. Install with the Wi-Fi `scp-put.py`/`rename` sequence, kill
   Maps, truncate `mtl2.log`, restart `backboardd`, open Maps, then pull the log and
   `compositor-*.raw`.
-- **Phone state after cleanup.** Maps 329 was killed, `/var/local/mtl2.log` and the
-  `compositor-2/3/10/13.raw`, `drawable.raw`, `compositor-sampled.raw` and
-  `compositor-map.raw` files were truncated to 0 bytes (the files remain for the next dump);
-  `/bin/df -h` now shows 745 MiB free. The current boot is still `backboardd` 58,
-  `SpringBoard` 25.
+- **`70a8759` installed; the hosting layer has a `context`, not a `contextId`.** The build
+  loaded (`Turnip Adreno 640`, `backboardd` 971). At the first Maps present the log shows
+  `_MKMapLayerHostingLayer` at depth 2, a plain `CALayer` (not a `CALayerHost`), with
+  `context <CAContext: 0x281d9d2d0>` and no `contextId`. The installed diagnostic returned
+  early at the missing `contextId`, so the root layer was not dumped. The app-side chain is
+  still 375x812 at every depth; snap phase 0/1 ran and the drawable is 1125x2436.
+- **Build `b9f619f`.** Uses the `context` object directly instead of `contextWithId:`, logs
+  the `CAContext` description, `contextId`/`slotId`/`valid`, the `layer`/`rootLayer`/`root`
+  candidates and their bounds, and the hosting class's ivars plus context/geometry method
+  names. `SWEETMTL_CONTEXTFIX=1` still resizes a <100 pt root to the host bounds;
+  `SWEETMTL_MAINSNAP=1` remains for the main-queue nudge. Run diagnostic-only first.
+- **Phone state after the `70a8759` run.** `backboardd` 971, `SpringBoard` 973, Maps 1001;
+  `/var/local/mtl2.log` 125,906 bytes; 795 MiB free. Maps is still running; kill it and
+  truncate the log before installing `b9f619f`.
 
 ### Maps: the filesystem was full; the new diagnostics load and the app tree is clean (2026-11-28)
 
