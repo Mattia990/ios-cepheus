@@ -2435,12 +2435,14 @@ static void logDrawableLayer(id drawable) {
 // sibling drawn over it, hides a surface that presented correctly.
 static void logLayerChain(id drawable) {
  id layer=[drawable valueForKey:@"layer"];
- for(unsigned depth=0;depth<5 && layer;depth++) {
-  NBLOG(@"native-metal: layer chain %u %@ frame %@ contentsScale %@ bounds %@ position %@ hidden %@ opacity %@ masksToBounds %@ bg %@ contents %@",
+ for(unsigned depth=0;depth<8 && layer;depth++) {
+  NBLOG(@"native-metal: layer chain %u %@ frame %@ contentsScale %@ bounds %@ position %@ hidden %@ opacity %@ opaque %@ masksToBounds %@ bg %@ contents %@",
         depth,NSStringFromClass([layer class]),layerValue(layer,@"frame"),layerValue(layer,@"contentsScale"),
         layerValue(layer,@"bounds"),layerValue(layer,@"position"),
-        layerValue(layer,@"hidden"),layerValue(layer,@"opacity"),layerValue(layer,@"masksToBounds"),
-        layerColor(layer),layerContents(layer));
+        layerValue(layer,@"hidden"),layerValue(layer,@"opacity"),layerValue(layer,@"opaque"),
+        layerValue(layer,@"masksToBounds"),layerColor(layer),layerContents(layer));
+  id mask=[layer valueForKey:@"mask"];
+  if(mask) NBLOG(@"native-metal: layer mask %u %@ bounds %@",depth,NSStringFromClass([mask class]),layerValue(mask,@"bounds"));
   // Siblings drawn after the MetalLayer hide it even when its own surface is correct.
   if(depth==0) {
    id superlayer=[layer valueForKey:@"superlayer"];
@@ -2568,9 +2570,9 @@ static int snapEveryPresents(void) {
 // the first commit carries 367x804, the second carries the saved 375x812. The first version read
 // each superlayer's bounds for the restore, which phase 0 had already shrunk, so layers 0 and 1
 // stayed at 374x811; save the layer's own geometry instead.
-static CGRect gSnapBounds[3];
-static CGPoint gSnapPositions[3];
-static bool gSnapSaved[3];
+static CGRect gSnapBounds[8];
+static CGPoint gSnapPositions[8];
+static bool gSnapSaved[8];
 static void snapLayerGeometry(id drawable,uint64_t presentCount) {
  const char *value=getenv("SWEETMTL_SNAP");
  if(!value || !*value || *value=='0')return;
@@ -2582,7 +2584,10 @@ static void snapLayerGeometry(id drawable,uint64_t presentCount) {
   ((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"begin"));
   ((void(*)(id,SEL,BOOL))objc_msgSend)(transaction,NSSelectorFromString(@"setDisableActions:"),YES);
  }
- for(unsigned depth=0;depth<3 && layer;depth++) {
+ // Walk the whole superlayer chain, not just the drawable, VKMapView and the hosting
+ // layer. Layers 3 and 4 have masksToBounds=1; if the render server kept their launch
+ // bounds (44 pt), they clip the map even when layers 0-2 are full-screen.
+ for(unsigned depth=0;depth<8 && layer;depth++) {
   NSValue *boundsValue=[layer valueForKey:@"bounds"];
   NSValue *positionValue=[layer valueForKey:@"position"];
   if(![boundsValue isKindOfClass:[NSValue class]] || ![positionValue isKindOfClass:[NSValue class]])break;

@@ -17,19 +17,29 @@ Last updated **2026-11-28** (newest work first under "Start here"). Read this fi
   120.0 69.4 33.2`, nonblack 43005/43005). The app's layer chain is 375x812 at present 0
   (model and presentation, `animations none`), so the render server's copy is the stale
   44 pt one. The map is full-screen until the location alert, then reverts to the strip.
-- **New build (local).** `NativeBridgeMetalFrontend.mm` adds `SWEETMTL_KILLGEOM=1`
-  (remove only `bounds`/`position`/`frame`/`transform` animations on the layer chain for
-  the first 600 presents; `KILLANIM` stays 0), `SWEETMTL_SNAPEVERY=<n>` (repeat the
-  two-phase 367x804 -> 375x812 nudge every n presents), and `layer presentation` logs at
-  present 0 and every 30th present below 600.
-- **Test plan.** Install the artifact, restart `backboardd`/`SpringBoard`, pre-create the
-  display dumps for the new surfaces, set `PRESENT=immediate`, `KILLGEOM=1`,
-  `SNAPEVERY=0`, `SNAP=1`, `KILLANIM=0`, launch Maps, dismiss the alert, pan. If the strip
-  returns, set `SNAPEVERY=60` (env-only, relaunch Maps). Pull `mtl2.log` and the display
-  dumps.
-- **Phone.** `192.168.1.100`; Maps 3385, `backboardd` 3161, `SpringBoard` 3163; display
-  surfaces 140/141/148/150; `/var/local/mtl2.log` holds only Maps' lines (the old
-  `backboardd` fd writes to the unlinked inode). Env currently `PRESENT=immediate`, `TX=0`.
+- **`3617792` installed (2026-11-28).** `SweetMetal2` `288de967...` (21,637,440 bytes),
+  dylib `9f7ea890...` (17,294,896 bytes), `CodeResources` `d06abe00...` (2,042 bytes),
+  Info.plist unchanged `82f7230b...`; pull-back matched. `backboardd` 842, `SpringBoard` 844;
+  display surfaces 41/42/49. Env `PRESENT=immediate`, `TX=0`, `SNAP=1`, `KILLGEOM=1`,
+  `SNAPEVERY=0`, `KILLANIM=0`, `CLEARBG=2`, `DUMP_DISPLAY=1`, `DUMP_DRAWABLE=1`.
+- **KILLGEOM=1 does not fix the strip.** Maps 1113 reached commit 1394 after the user tapped
+  “Allow While Using App” and panned. `layer presentation` at present 0/30/60/.../570
+  (20 blocks) is 375x812 for `MetalLayer`, `VKMapView`, `_MKMapLayerHostingLayer` and
+  CALayers 3-5, `animations none`. The app drawable is a full map (`mean 118.3 69.7 30.8`,
+  nonblack 43005/43005). Display 41/42 still show rows 0-131 map, rows 132+ black, bottom
+  sheet dark. The app's model and presentation geometry is correct; the render server's
+  copy is still 44 pt.
+- **The snap misses the clipping layers.** `snapLayerGeometry` walked only layers 0-2.
+  Layers 3 and 4 are `masksToBounds 1`; if the render server kept their 44-pt launch bounds,
+  they clip the map even when layers 0-2 are full-screen. New local build extends the
+  two-phase snap to all 8 chain layers and logs `opaque` and `mask` in the chain.
+- **Test plan.** Push/build/install, restart `backboardd`/`SpringBoard`, pre-create the
+  display dumps for the new surfaces, set `PRESENT=immediate`, `SNAP=1`, `KILLGEOM=1`,
+  `SNAPEVERY=0`, launch Maps, tap Allow, pan. If the strip remains, set `SNAPEVERY=60`
+  (env-only, relaunch Maps).
+- **Phone.** `192.168.1.100`; Maps 1113, `backboardd` 842, `SpringBoard` 844; display
+  surfaces 41/42/49; env currently `PRESENT=immediate`, `TX=0`, `KILLGEOM=1`,
+  `SNAPEVERY=0`.
 
 ### Maps: the drawable has the map; the compositor's map draw still yields a top strip (2026-11-27)
 
