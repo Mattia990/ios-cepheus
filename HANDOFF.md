@@ -5,6 +5,44 @@ Last updated **2026-11-28** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: the cover is the sheet container above the map, not the map clip (2026-11-28)
+
+- **`CONTEXTFIX=2` ran; there is no remote map context to fix.** Installed `1d19f3ad85fd...`
+  (source `ed10e91`) and ran `contextfix2.env`. `context fix` never fired. The 54
+  `context small` lines are all 375x44 / 375x36 status-bar and backdrop layers with no
+  contents. The context tree is the app's own window: root `UIWindowLayer` 375x812, and the
+  map branch ends at a depth-10 `_MKMapLayerHostingLayer` 375x812 with one sublayer. The
+  walk stops at depth 10, so VKMapView/MetalLayer (depths 11-12) were never logged, but the
+  window root and the hosting layer are full-screen. Drop the remote-root theory.
+- **The screen is the map only in the 44-pt status bar area.** `display-138-frozen.raw`
+  rows 0-131 are a map (`mean 130.6 57.0 33.8`); rows 132+ are black; the bottom sheet is
+  normal. The PNG `display-138-bgra.png` shows the blue map behind the status bar, black
+  below it, and the map controls and bottom sheet drawn on top of the black. Display 146 is
+  an unrelated grayscale vertical gradient (119 -> 0), a stale/other display target.
+- **The black cover starts at y=44, not y=0.** The app-side sibling dump at chain depth 5
+  has, above the map branch (index 0), a `CALayer frame {{0, 44}, {375, 734}}` (index 1) --
+  exactly the covered region. It is the bottom-sheet container; on this stack its backing
+  store is opaque black, so it hides the live map while the sheet and controls (its
+  sublayers) draw normally. This is the strongest cover candidate so far. The earlier
+  full-screen map draw at vertex offset 1376 still targets the display; the 1125x132 quad
+  at offset 928 is the 44-pt status-bar backdrop, not the map layer.
+- **Next build `dd6fcdb`: `SWEETMTL_SHEETFIX`.** `=2` hides the 375x734 sibling above the
+  map branch (diagnostic: the map should fill the screen, the sheet disappears); `=1`
+  clears its background, contents and `opaque` instead (keeps the sheet). The build also
+  flushes the `CATransaction` after the snap (`+[CATransaction flush]`) so a nested
+  transaction cannot leave the render server at the launch geometry, and the compositor
+  `maps draw` line now includes the pass target and vertex offset.
+- **Test order.** Install, set `sheetfix.env` with `SHEETFIX=2`, restart `backboardd`,
+  pre-create the new display dumps, open Maps, wait, freeze/pull display 0/1. If the map
+  fills the screen, the sheet container is the cover; then test `SHEETFIX=1` to keep the
+  sheet. If `SHEETFIX=2` changes nothing, the cover is server-side and the next step is the
+  render server's layer tree, not the app's.
+- **Phone state after the `CONTEXTFIX=2` run.** `backboardd` 2733, `SpringBoard` 2735,
+  Maps 2767; display surfaces 138/139/146/149; 1.0 GiB free; `/var/local/mtl2-env` is
+  `contextfix2.env`; `run1.log` is 151,525 bytes. The local frozen raws and PNGs are in
+  `/private/var/folders/.../cepheus-install-1d19f3ad/`. Kill Maps and truncate the log
+  before the next install.
+
 ### Maps: the remote context root is full-screen; `MAINSNAP` does not fix the strip (2026-11-28)
 
 - **`0a267fb` installed and the context diagnostic ran.** `_MKMapLayerHostingLayer` (depth 2)
