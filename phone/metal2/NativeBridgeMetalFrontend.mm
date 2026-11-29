@@ -3037,11 +3037,14 @@ static id viewGet(id view,NSString *key) {
  return view && [view respondsToSelector:NSSelectorFromString(key)]?[view valueForKey:key]:nil;
 }
 static CGRect viewBounds(id view) {
- if(!view || ![view respondsToSelector:NSSelectorFromString(@"bounds")])return CGRectZero;
+ // CGRectZero is not visible through this file's includes; use a literal zero rect.
+ CGRect zero={{0,0},{0,0}};
+ if(!view || ![view respondsToSelector:NSSelectorFromString(@"bounds")])return zero;
  return ((CGRect(*)(id,SEL))objc_msgSend)(view,NSSelectorFromString(@"bounds"));
 }
 static CGRect viewFrameInWindow(id view,id window) {
- if(!view)return CGRectZero;
+ CGRect zero={{0,0},{0,0}};
+ if(!view)return zero;
  SEL sel=NSSelectorFromString(@"convertRect:toView:");
  if(window && [view respondsToSelector:sel])
   return ((CGRect(*)(id,SEL,CGRect,id))objc_msgSend)(view,sel,viewBounds(view),window);
