@@ -5,6 +5,53 @@ Last updated **2026-11-29** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: hiding the black sheet leaves reveals the full map; keep them hidden (2026-11-29)
+
+- **`e5293c16` (timer build) installed and `SHEETFIX=7` ran.** Artifact hashes: `SweetMetal2`
+  `e5293c16...` (21,654,912 bytes), dylib `8c2fffa3...` (17,294,896 bytes), `CodeResources`
+  `737b41bf...` (2,042 bytes); all pulled back and matched. Old bundle saved as
+  `SweetMetal2.before-27819503` / `libvulkan_freedreno.before-6162ca6d.dylib` /
+  `CodeResources.before-5cb8a00f`. `backboardd` 1549, `SpringBoard` 1551; display surfaces
+  69/70/77/80.
+- **Timed run.** `backboardd` restarted at t0; Maps launched with `openapp com.apple.Maps`
+  at t0+40 s (PID 1592). The 40 s display-dump gate put one dump at t0+50 s (hide phase) and
+  one at t0+90 s (clear phase); the files were frozen at t0+62 s and t0+102 s. The timer
+  logged `sheet timer hide depth 5 index 1 CALayer frame {{0, 44}, {375, 734}}` at tick 0 and
+  `sheet timer clear depth 5 index 1 CALayer frame {{0, 44}, {321, 734}} cleared 0` at tick 48.
+- **Hide phase: one scanout buffer is a full-screen map.** `display-70-hide` is map-like from
+  row 0 to ~2000 (overall mean `51.7 35.5 27.0`, no near-black row); `display-69-hide` is the
+  old strip (map rows 0-131, black below). The two buffers disagree because only one got the
+  post-hide composite. This is the first direct proof that the map layer is full-screen and
+  that the sheet container is the cover.
+- **Clear phase: the strip is back on both buffers.** `display-69-clear` and
+  `display-70-clear` are identical: map rows 0-131 (mean `130.1 57.0 33.0`), black rows
+  132-1400, card rows 1400+ (mean ~`53 47 47`). The clear branch unhid the `321x734` leaf and
+  cleared 0 descendants, so the black returned.
+- **The cover is three black leaf layers sharing one `CGColor`.** With `SWEETMTL_TREE=12`
+  (env-only rerun, Maps 1746) the tree at 24 s shows:
+  - depth 7 `CALayer` `{{0, 44}, {321, 734}}` `subs 0`, `bg <CGColor 0x28300a940>` (the leaf
+    the timer matched; `hidden 1` during the hide phase),
+  - depth 9 and depth 8 `CALayer` `{{0, 44}, {375, 443}}` `subs 0`, same `CGColor`,
+  - depth 5 `CALayer` `{{0, 487}, {375, 325}}` `bg none` `subs 4` (the card),
+  - depth 8 `CALayer` `{{10, 54}, {355, 423}}` `subs 1` (sheet content, not a leaf).
+  The shared color is `<CGColor 0x28300a940>` (monochrome, components `( 0 0 )`). The card
+  is a separate branch at `y=487`, so hiding the `y=44` leaves does not touch it.
+- **Next build `SHEETFIX=8` (hide-only).** At tick 0 the timer captures the shared
+  `backgroundColor` from the `321x734` sibling, then every 250 ms walks the window tree from
+  the root and sets `hidden=YES` on every leaf whose `backgroundColor` is that exact color and
+  whose frame is `y` 40-100, width >= 300, height >= 200. It never unhides. This catches the
+  `321x734` container and both `375x443` backdrops, and leaves the `y=487` card alone. Logs
+  `sheet timer hid leaf ...` (first 16) and `sheet timer hide-only tick ... hidden N` at ticks
+  0/40/96. `SWEETMTL_TREE=12` still dumps the tree at 10 s and 24 s. The old present-driven
+  clear is skipped for `=7`/`=8`.
+- **Test `sheetfix8.env`.** Install, restart `backboardd`, pre-create the display dumps 0666,
+  launch Maps, freeze display 0/1 at ~50 s and ~90 s (both after the hide; the gate is 40 s).
+  Both scanout buffers should show the map, with the card at `y=487` intact. Pull the log and
+  check `hidden 3` and the tree; the `375x443` leaves should be `hidden 1` at 24 s.
+- **Phone state after this run.** Maps 1746 killed, `/var/local/mtl2.log` truncated, the six
+  hide/clear display raws truncated; 781 MiB free. `/var/local/mtl2-env` is `tree12.env`
+  (`SHEETFIX=7`, `TREE=12`); the next install replaces it with `sheetfix8.env`.
+
 ### Maps: the cover lands after the last present; the fix must run on a timer (2026-11-29)
 
 - **`dd6fcdb` installed and `SHEETFIX=2` ran.** Artifact hashes: `SweetMetal2`
@@ -26,13 +73,13 @@ Last updated **2026-11-29** (newest work first under "Start here"). Read this fi
   with a map mean (`compositor import 2 id 45 ... mean 50.3 25.6 13.1`); the visible strip is
   the top of that frame, not a separate 44-pt render. The map-likeness filter (`mean[0] > 80`)
   misses this dim map, which is why the `maps draw` lines are the bright launch snapshot.
-- **Next build `SHEETFIX=7` + timer.** `startSheetFixTimer` captures the map layer at the
-  first present and runs `sheetTimerTick` every 250 ms for 150 s. Ticks 0-47 (12 s) hide the
-  matched `375x734` sibling (diagnostic: the map should fill the screen); tick 48+ unhides it
-  and clears the background/contents/opaque of every full-container-size (`>=300x600`)
-  descendant (the dimming/backdrop view), keeping the sheet card. `SWEETMTL_TREE=8` dumps the
-  layer tree from the window root at 10 s and 24 s. Test env `sheettimer.env`; freeze display
-  0/1 at ~10 s (hide phase) and again at ~25 s (clear phase).
+- **`SHEETFIX=7` + timer ran; superseded by `=8` above.** `startSheetFixTimer` captures the
+  map layer at the first present and runs `sheetTimerTick` every 250 ms for 150 s. Ticks 0-47
+  (12 s) hide the matched `375x734` sibling; tick 48+ unhides it and clears the
+  background/contents/opaque of every full-container-size (`>=300x600`) descendant. The hide
+  phase showed the full map in one scanout buffer; the clear phase brought the strip back.
+  `SWEETMTL_TREE=8` dumps the layer tree from the window root at 10 s and 24 s. Test env
+  `sheettimer.env`; freeze display 0/1 at ~10 s (hide phase) and again at ~25 s (clear phase).
 - **Phone cleanup after the run.** Maps killed (562), `/var/local/mtl2.log` truncated, the
   frozen display raws truncated; 876 MiB free. `/var/local/mtl2-env` was `sheetfix2.env`;
   the next install replaces it with `sheettimer.env`.
