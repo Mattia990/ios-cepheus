@@ -546,32 +546,49 @@ static std::string quartzCoreCallers();
   text+=text.empty()?"":" ";text+=c.name?c.name:head;snprintf(head,sizeof head,":%llu:",(unsigned long long)c.type);text+=head;
   for(uint64_t i=0;i<c.length;i++){snprintf(head,sizeof head,"%02x",((const uint8_t *)c.bytes)[i]);text+=head;}
  }
+ // The compositor's map draw is the image draw with one destination and blend 36:
+ // image_function0=1, has_image_0A=1, texture_function=1, dest_count=0. Both patches below
+ // scope to that exact combination; capture it before either one changes a constant.
+ bool mapImage=false,mapHasImage0A=false,mapTexture1=false,mapDestZero=false,mapBlend36=false;
+ if([name isEqualToString:@"fixed_frag_lph_cph"]) {
+  for(const NmbConstant &c:constants) {
+   if(!c.name || !c.bytes || c.length<1)continue;
+   const uint8_t v=*(const uint8_t *)c.bytes;
+   if(!strcmp(c.name,"fc_image_function0") && v==1)mapImage=true;
+   else if(!strcmp(c.name,"fc_has_image_0A") && v==1)mapHasImage0A=true;
+   else if(!strcmp(c.name,"fc_texture_function") && v==1)mapTexture1=true;
+   else if(!strcmp(c.name,"fc_dest_count") && v==0)mapDestZero=true;
+   else if(!strcmp(c.name,"fc_blend_function") && v==36)mapBlend36=true;
+  }
+ }
  // SWEETMTL_DESTFIX=1: QuartzCore specialises the compositor's map draw with fc_dest_count=0
  // (one destination) while framebuffer fetch is on. The shader's has_dest_0 predicate is then
  // false and its framebuffer-fetch output is the +qnan "unused" colour, so the map draw stores
  // NaN (black) even though the sampled image is the map. Treat that one-destination case as
- // dest_count=1, the value the visible card pipeline carries. Scoped to the image draw
- // (image_function0=1, has_image_0A=1, texture_function=1, dest_count=0); every other
- // specialization keeps its constants.
+ // dest_count=1, the value the visible card pipeline carries.
  static int destFix=-1;
  if(destFix<0){const char *value=getenv("SWEETMTL_DESTFIX");destFix=value && *value && *value!='0';}
- if(destFix && [name isEqualToString:@"fixed_frag_lph_cph"]) {
-  bool image0=false,hasImage0A=false,texture1=false,destZero=false;
-  for(const NmbConstant &c:constants) {
-   if(!c.name || !c.bytes || c.length<1)continue;
-   const uint8_t v=*(const uint8_t *)c.bytes;
-   if(!strcmp(c.name,"fc_image_function0") && v==1)image0=true;
-   else if(!strcmp(c.name,"fc_has_image_0A") && v==1)hasImage0A=true;
-   else if(!strcmp(c.name,"fc_texture_function") && v==1)texture1=true;
-   else if(!strcmp(c.name,"fc_dest_count") && v==0)destZero=true;
-  }
-  if(image0 && hasImage0A && texture1 && destZero) {
-   static const uint8_t one=1;
-   for(NmbConstant &c:constants)
-    if(c.name && !strcmp(c.name,"fc_dest_count")){c.bytes=&one;c.length=1;}
-   static std::atomic<uint64_t> destFixLogs;
-   if(destFixLogs.fetch_add(1)<8)NBLOG(@"native-metal: destfix %@ fc_dest_count 0 -> 1",name);
-  }
+ if(destFix && mapImage && mapHasImage0A && mapTexture1 && mapDestZero) {
+  static const uint8_t one=1;
+  for(NmbConstant &c:constants)
+   if(c.name && !strcmp(c.name,"fc_dest_count")){c.bytes=&one;c.length=1;}
+  static std::atomic<uint64_t> destFixLogs;
+  if(destFixLogs.fetch_add(1)<8)NBLOG(@"native-metal: destfix %@ fc_dest_count 0 -> 1",name);
+ }
+ // SWEETMTL_MAPBLEND=1: even with has_dest_0 true, blend 36 is a difference-style equation
+ // (src + dst - 2*dst*src.a) whose output alpha is src.a*dst.a and whose RGB is clamped to
+ // that alpha, so it depends on the framebuffer-fetch destination. ONLYMAP kept the destination
+ // opaque and the result was still black, so the fetch (or a zero destination) is suspect. The
+ // map is an opaque full-screen quad, so function 1 (source) writes the sampled map directly and
+ // bypasses the fetch; function 0 is the shader's "zero" case, not a replace.
+ static int mapBlend=-1;
+ if(mapBlend<0){const char *value=getenv("SWEETMTL_MAPBLEND");mapBlend=value && *value && *value!='0';}
+ if(mapBlend && mapImage && mapHasImage0A && mapTexture1 && mapDestZero && mapBlend36) {
+  static const uint8_t source=1;
+  for(NmbConstant &c:constants)
+   if(c.name && !strcmp(c.name,"fc_blend_function")){c.bytes=&source;c.length=1;}
+  static std::atomic<uint64_t> mapBlendLogs;
+  if(mapBlendLogs.fetch_add(1)<8)NBLOG(@"native-metal: mapblend %@ fc_blend_function 36 -> 1",name);
  }
  const uint64_t functionBegan=nowUs();
  NmbFunction *handle=nmb_function_new_specialized(_handle,name.UTF8String,constants.data(),(uint32_t)constants.size());gTimeFunction.add(functionBegan);
