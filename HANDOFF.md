@@ -5,6 +5,111 @@ Last updated **2026-11-29** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: the map quad is at 2544, and the next build measures the draw's real state (2026-11-29)
+
+- **The "map quad at 1392" finding was a misread; the map quad is at shared-buffer offset
+  2544.** The trace dumps 128 bytes from the *last* vertex binding, which at the map draw was
+  index 3 (the texture matrix) at 1376, so the floats after the 16-byte matrix at 1392 looked
+  like a map quad. They are not: positions `(-112.5,-243.6)-(1237.5,2679.6)` are the map
+  layer's 10% overscan background, and its texcoords are uninitialised (`v0 (0,0.5)`,
+  `v1 (0,0.5)`, `v2 (0.333,0.5)`, `v3 (nan,nan)`). Scanning the same `compositor-vb3.raw` for
+  a quad with a real 2D UV rect found the map image quad at **absolute 2544** (file offset
+  1168): positions `(0,0) (1125,0) (1125,2436) (0,2436)`, texcoords
+  `(0,0) (1,0) (1,1) (0,1)`, colour `(1,1,1,1)`. The MVP at index 2 offset 176 is the
+  orthographic matrix for that quad (`2/1125`, `-2/2436`), so the map draw is geometrically
+  the full screen.
+- **The map pipeline and vertex layout are now pinned.** The map draw uses
+  `com.apple.coreanimation.draw.PBGRABsovXm_TimgA2Xhf_Isrc` with
+  `fc_texture_function=1`, `fc_has_image_0A=1`, `fc_image_count=1`,
+  `fc_texcoord_count0=1`, `fc_texcoord_count1=0`, `fc_has_lod_bias=1`,
+  `fc_plane_count0=1`, `fc_vertex_layout=0`. The vertex descriptor is
+  `a0=31:0:1:48:1:1 a1=29:16:1:48:1:1 a2=29:24:1:48:1:1 a3=27:32:1:48:1:1`:
+  position `float4` at 0, texcoord0 `float2` at 16, texcoord1 `float2` at 24, colour
+  `half4` at 32, stride 48, all from **buffer index 1**. The texture matrix is a `float4`
+  scale+offset, not a 2x2 matrix: the AIR does `uv' = uv * (m0,m1) + (m2,m3)`, and the
+  bound `(1,1,0,0)` is the identity.
+- **`fc_generic=0` means the fragment config buffer is not read.** `fixed_frag_lph_cph` starts
+  with `has_config = fc_generic`; when it is 0 the shader selects the static
+  `fc_fragment_shader_config` built from the function constants, not the 52-byte buffer 0.
+  The per-draw config buffer (and any inline bytes at index 0) therefore cannot explain the
+  black; the specialized constants (now logged) and the 176-byte uniforms buffer 1 are the
+  state that matters. The config dump is a cross-check, not the suspect.
+- **The shader slot matches the binding.** `fixed_frag_lph_cph` puts `img_tex_0A` at
+  texture location index 3 and `img_samp_0` at sampler 0; the map draw binds the map
+  surface at slot 3. The fragment config is buffer 0 (52 bytes), the uniforms buffer 1
+  (176 bytes), `lod_bias` buffer 2; with `fc_generic=0` the config bytes are not read.
+  The old `frag 0 0 0 0` trace line was only the last inline `setFragmentBytes`, not the
+  config.
+- **Uncommitted diagnostic build.** `phone/metal2/NativeBridgeMetalFrontend.mm` (+286/-6)
+  adds, all gated and off by default:
+  - `SWEETMTL_MAPDIAG=1`: at the map draw, logs the pipeline's vertex/fragment names,
+    specialized constants, vertex descriptor and colour attachments; every fragment
+    buffer 0..7 with its tracked offset and 192 bytes of floats; every inline fragment
+    byte table; every fragment sampler's filter/address/compare/LOD fields; every texture
+    slot (IOSurface id, size, format, Metal usage); every vertex buffer with its **tracked**
+    offset (index 1 gets 192 bytes = four vertices); and the index buffer's values.
+  - `SWEETMTL_MAPREADBACK=1`: after the map pass ends, encodes a 64x64 centre copy of the
+    sampled map texture on the same command buffer and, on completion, logs the GPU mean
+    next to the CPU surface mean for the same patch. A black GPU readback against a
+    blue/green CPU patch says the imported VkImage (or its shadow) is black; a matching
+    readback says the fault is in the fragment state.
+  - `setVertexBufferOffset:`/`setFragmentBufferOffset:` are now tracked per index, and the
+    old `rebindCompositorMapVertices` experiment (which would have bound the wrong data)
+    is removed. `SWEETMTL_MAPREBIND` is gone.
+- **Next test.** Commit/push this file, dispatch the GitHub `userland` workflow, install
+  the artifact, and set `/var/local/mtl2-env` to the block below (a new `mapdiag.env`);
+  `SWEETMTL_COMPDUMP=0` because the diag logs the floats and `/var/local` is tight. Before
+  restarting `backboardd`, truncate `/var/local/mtl2.log` (the last run left it un-truncated,
+  and the disk is ~97% full) and truncate the old `display-*.raw` files so the new dumps
+  have room. Restart `backboardd`, launch Maps, wait ~90 s, pull `/var/local/mtl2.log` and
+  the display raws. Success is not required for this run: the log alone decides the next fix.
+  - `mapdiag vert buffer 1 ... off 2544` and four vertices `0,0 / 1125,0 / 1125,2436 /
+    0,2436` mean the binding is right. `off 240` (card) or `off 1392` (overscan) means the
+    app's offset never reached the draw, and the next fix is in the offset path.
+  - `mapreadback cpu ... mean` blue/green vs `mapreadback status 2 mean 0 0 0` means the
+    GPU image is black; fix the IOSurface import/shadow copy. Both blue/green means the
+    image is fine and the fragment config/uniforms/sampler are the remaining suspects.
+    CPU black with a blue/green GPU line means the CPU read ran before the app's write (or
+    read a stale mapping); the GPU value is the one the shader sampled.
+  - `mapdiag frag buffer 0`/`1` zeros, a missing `mapdiag frag sampler 0`, or a config
+    buffer whose floats are not the layer's colour/opacity point at the runtime's
+    fragment binding rather than the geometry.
+  - If `mapreadback refused: ...` appears, the copy path cannot read the imported image;
+    the refusal text is still evidence about the image's usage/layout. The `usage` field on
+    `mapdiag frag texture 3` says whether CA even asked for transfer-source; the runtime may
+    add it at import, so a low `usage` alone does not explain a refusal.
+- **Env for the run.**
+  ```
+  SWEETMTL_DUMP_DISPLAY=1
+  SWEETMTL_DUMP_DRAWABLE=1
+  SWEETMTL_PRESENT=immediate
+  SWEETMTL_TX=0
+  SWEETMTL_LAYERS=1
+  SWEETMTL_SNAP=1
+  SWEETMTL_COMPOSITOR=1
+  SWEETMTL_KILLANIM=0
+  SWEETMTL_KILLGEOM=1
+  SWEETMTL_SNAPEVERY=0
+  SWEETMTL_HOLD=0
+  SWEETMTL_INTROSPECT=1
+  SWEETMTL_CLEARBG=2
+  SWEETMTL_COMPDUMP=0
+  SWEETMTL_MAPVERT=1
+  SWEETMTL_MAPDIAG=1
+  SWEETMTL_MAPREADBACK=1
+  SWEETMTL_COMPOSITOR_ONLYMAP=0
+  SWEETMTL_CONTEXTFIX=0
+  SWEETMTL_SHEETFIX=0
+  SWEETMTL_TREE=0
+  SWEETMTL_VIEWS=0
+  ```
+- **Phone state before this run.** From the last `dumpmap` run: `backboardd` 1161,
+  `SpringBoard` 1163, Maps 1205; display surfaces 68/69/76/79; `/var/local/mtl2-env` is
+  `dumpmap.env`; `/var/local/mtl2.log` was **not** truncated after the run. Touch input still
+  needs a full power-off cold boot; a warm restart is only for the launch check. Kill Maps
+  and truncate the log after the test. `/var/local` is ~97% full; the new env drops the
+  11 MB COMPDUMP raws.
+
 ### Maps: the cover is the map container's third full-screen leaf (2026-11-29)
 
 - **`ea4e0429` (frame-only `=8`) installed and ran.** Artifact hashes: `SweetMetal2`

@@ -607,6 +607,14 @@ static std::string quartzCoreCallers();
 @end
 @interface NBRenderPipeline : NBObject
 @property(nonatomic) NmbRenderPipeline *handle;
+// The descriptor as CA made it, kept for the draw-time diagnostic: the journal line alone cannot
+// be tied to the pipeline object the compositor binds at the map draw.
+@property(nonatomic, copy) NSString *vertexName;
+@property(nonatomic, copy) NSString *fragmentName;
+@property(nonatomic, copy) NSString *vertexConstants;
+@property(nonatomic, copy) NSString *fragmentConstants;
+@property(nonatomic, copy) NSString *vertexDescriptorText;
+@property(nonatomic, copy) NSString *colorAttachmentText;
 @end
 @implementation NBRenderPipeline
 - (void)dealloc {nmb_render_pipeline_release(_handle);}
@@ -618,6 +626,10 @@ static std::string quartzCoreCallers();
 @end
 @interface NBSampler : NBObject
 @property(nonatomic) NmbSampler *handle;
+// The descriptor fields, kept so the draw-time diagnostic can name the sampler the shader uses.
+@property(nonatomic) NSUInteger minFilter,magFilter,mipFilter,sAddress,tAddress,rAddress,borderColor,compareFunction;
+@property(nonatomic) BOOL normalizedCoordinates;
+@property(nonatomic) float lodMinClamp,lodMaxClamp;
 @end
 @implementation NBSampler
 - (void)dealloc {nmb_sampler_release(_handle);}
@@ -744,13 +756,28 @@ static NSUInteger gCompositorVertexBytesLength;
 static NSUInteger gCompositorVertexBytesIndex;
 static float gCompositorFragmentBytes[4]={0,0,0,0};
 static NSUInteger gCompositorFragmentBytesLength;
+// Inline fragment bytes are per index; CA may put the config and the uniforms there instead of
+// in buffers, so keep a small table rather than only the last call.
+static uint8_t gCompositorFragmentBytesTable[8][256];
+static NSUInteger gCompositorFragmentBytesLengths[8];
+static BOOL gCompositorFragmentBytesSet[8];
+static NBSampler *gCompositorFragmentSamplers[16];
 static NBTexture *gCompositorDrawTextures[8];
 static void *gCompositorDrawPipeline;
+static NSString *gCompositorDrawVertexName,*gCompositorDrawFragmentName;
+static NSString *gCompositorDrawVertexConstants,*gCompositorDrawFragmentConstants;
+static NSString *gCompositorDrawVertexDescriptor,*gCompositorDrawColorAttachments;
 // The map draw's own quad: the last vertex buffer at one index is usually a transform, so keep
 // every vertex-buffer binding and the index buffer current at the draw. The geometry dump reads
 // them at the map draw, which is the only place the render server's placement is visible.
 static NBBuffer *gCompositorVertexBuffers[8];
 static NSUInteger gCompositorVertexOffsets[8];
+// Fragment buffers are where CA keeps the config (index 0) and the uniforms (index 1) the image
+// shader reads; the vertex-only trace above never showed them. Track the whole table so the map
+// draw can log exactly what the fragment stage had bound.
+static NBBuffer *gCompositorFragmentBuffers[8];
+static NSUInteger gCompositorFragmentOffsets[8];
+static BOOL gCompositorFragmentBufferSet[8];
 static NBBuffer *gCompositorIndexBuffer;
 static NSUInteger gCompositorIndexOffset,gCompositorIndexCount;
 static MTLIndexType gCompositorIndexType;
@@ -758,6 +785,14 @@ static uint32_t gCompositorPassTarget;
 static float gCompositorPassClear[4];
 static NSUInteger gCompositorPassLoad,gCompositorPassStore;
 static std::atomic<uint64_t> gCompositorGeometryDumps;
+// SWEETMTL_MAPREADBACK=1: copy a patch of the map texture the compositor sampled back to the CPU
+// after the GPU ran. The surface's CPU bytes hold the map; a black readback says the imported
+// VkImage (or its shadow) is what the shader sees, while a map-coloured readback puts the fault
+// in the fragment state instead.
+static NmbBuffer *gMapReadbackBuffer;
+static NBTexture *gMapReadbackTexture;
+static BOOL gMapReadbackPending,gMapReadbackInFlight;
+static std::atomic<uint64_t> gMapReadbacks;
 @interface NBEncoder : NBObject
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
@@ -780,6 +815,64 @@ static void waitForResource(id resource) {
  }
  gTimeResourceWait.add(began);
 }
+static bool compositorMapReadback(void) {
+ static int enabled=-1;
+ if(enabled<0){const char *value=getenv("SWEETMTL_MAPREADBACK");enabled=value && *value && *value!='0';}
+ return enabled!=0;
+}
+static void issueCompositorMapReadback(NBCommandBuffer *commandBuffer) {
+ if(!gMapReadbackTexture || !gMapReadbackTexture.surface || !commandBuffer.handle)return;
+ if(commandBuffer.failedLocally || gMapReadbackInFlight || gMapReadbacks.load()>=4)return;
+ if(!gMapReadbackBuffer)gMapReadbackBuffer=nmb_buffer_new(gDevice,64*64*4,MTLResourceStorageModeShared,nullptr);
+ if(!gMapReadbackBuffer){NBLOG(@"native-metal: mapreadback buffer refused: %@",lastError());return;}
+ NmbEncoder *blit=nmb_blit_encoder_new(commandBuffer.handle);
+ if(!blit){NBLOG(@"native-metal: mapreadback encoder refused: %@",lastError());return;}
+ IOSurfaceRef surface=gMapReadbackTexture.surface;
+ const uint64_t width=IOSurfaceGetWidth(surface),height=IOSurfaceGetHeight(surface);
+ const uint64_t w=MIN(width,(uint64_t)64),h=MIN(height,(uint64_t)64);
+ const uint64_t origin[3]={(width-w)/2,(height-h)/2,0},extent[3]={w,h,1};
+ const uint64_t row=w*4;
+ // The same patch on the CPU: the surface the app wrote and the image the shader samples must
+ // agree; when they do not, the import/copy is the fault and not the fragment state.
+ const uint8_t *base=(const uint8_t *)IOSurfaceGetBaseAddress(surface);
+ const size_t cpuRow=IOSurfaceGetBytesPerRow(surface);
+ if(base && cpuRow>=width*4) {
+  sys_dcache_flush((void *)base,IOSurfaceGetAllocSize(surface));
+  double cr=0,cg=0,cb=0;uint64_t cnz=0;
+  for(uint64_t y=0;y<h;y++)for(uint64_t x=0;x<w;x++) {
+   const uint8_t *q=base+(origin[1]+y)*cpuRow+(origin[0]+x)*4;
+   cb+=q[0];cg+=q[1];cr+=q[2];
+   if(q[0]+q[1]+q[2]>12)cnz++;
+  }
+  NBLOG(@"native-metal: mapreadback cpu %llux%llu at %llu,%llu mean %.1f %.1f %.1f nonzero %.1f%%",
+        (unsigned long long)w,(unsigned long long)h,(unsigned long long)origin[0],(unsigned long long)origin[1],
+        cr/(w*h),cg/(w*h),cb/(w*h),100.0*cnz/(w*h));
+ }
+ const bool ok=nmb_blit_texture_to_buffer(blit,gMapReadbackTexture.handle,0,0,origin,extent,gMapReadbackBuffer,0,row,row*h);
+ if(!ok)NBLOG(@"native-metal: mapreadback refused: %@",lastError());
+ nmb_encoder_end(blit);
+ if(!ok)return;
+ gMapReadbacks++;
+ gMapReadbackInFlight=YES;
+ NmbBuffer *buffer=gMapReadbackBuffer;
+ const uint64_t pixels=w*h;
+ NBLOG(@"native-metal: mapreadback encoded %llux%llu at %llu,%llu",(unsigned long long)w,(unsigned long long)h,
+       (unsigned long long)origin[0],(unsigned long long)origin[1]);
+ [(id<MTLCommandBuffer>)commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+  (void)cb;
+  const uint8_t *p=(const uint8_t *)nmb_buffer_contents(buffer);
+  if(!p){gMapReadbackInFlight=NO;NBLOG(@"native-metal: mapreadback no contents");return;}
+  double r=0,g=0,b=0,a=0;uint64_t nonzero=0;
+  for(uint64_t i=0;i<pixels;i++) {
+   const uint8_t *q=p+i*4;
+   b+=q[0];g+=q[1];r+=q[2];a+=q[3];
+   if(q[0]+q[1]+q[2]>12)nonzero++;
+  }
+  gMapReadbackInFlight=NO;
+  NBLOG(@"native-metal: mapreadback status %lu mean %.1f %.1f %.1f alpha %.1f nonzero %.1f%% first %u %u %u %u",
+        (unsigned long)cb.status,r/pixels,g/pixels,b/pixels,a/pixels,100.0*nonzero/pixels,p[2],p[1],p[0],p[3]);
+ }];
+}
 @implementation NBEncoder
 - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
 - (bool)check:(bool)ok what:(const char *)what {
@@ -790,6 +883,12 @@ static void waitForResource(id resource) {
  NmbEncoder *handle=_handle;_handle=nullptr;
  if(!handle){[_commandBuffer refuse:@"endEncoding twice"];return;}
  [self check:nmb_encoder_end(handle) what:"endEncoding"];
+ // The map texture is sampled by this pass; copy it on the same command buffer so the readback is
+ // ordered after the draw and still inside the frame that owns the surface.
+ if(self.compositor && gMapReadbackPending) {
+  gMapReadbackPending=NO;
+  issueCompositorMapReadback(_commandBuffer);
+ }
 }
 - (void)insertDebugSignpost:(NSString *)s {(void)s;}
 - (void)pushDebugGroup:(NSString *)s {(void)s;}
@@ -807,6 +906,12 @@ static void waitForResource(id resource) {
    gCompositorVertexOffsets[index]=offset;
   }
  }
+ if(self.compositor && stage==2 && index<8) {
+  gCompositorFragmentBuffers[index]=[buffer isKindOfClass:[NBBuffer class]]?(NBBuffer *)buffer:nil;
+  gCompositorFragmentOffsets[index]=offset;
+  gCompositorFragmentBufferSet[index]=buffer!=nil;
+  gCompositorFragmentBytesSet[index]=NO;
+ }
  [self check:nmb_encoder_set_buffer(_handle,stage,buffer?[(NBBuffer *)buffer handle]:nullptr,offset,(uint32_t)index) what:"setBuffer"];
 }
 - (void)texture:(id<MTLTexture>)texture index:(NSUInteger)index stage:(uint32_t)stage {
@@ -819,6 +924,8 @@ static void waitForResource(id resource) {
 }
 - (void)sampler:(id<MTLSamplerState>)sampler index:(NSUInteger)index stage:(uint32_t)stage {
  if(sampler && ![(id)sampler isKindOfClass:[NBSampler class]]){[_commandBuffer refuse:@"foreign sampler"];return;}
+ if(self.compositor && stage==2 && index<16)
+  gCompositorFragmentSamplers[index]=[sampler isKindOfClass:[NBSampler class]]?(NBSampler *)sampler:nil;
  [self check:nmb_encoder_set_sampler(_handle,stage,sampler?[(NBSampler *)sampler handle]:nullptr,(uint32_t)index) what:"setSamplerState"];
 }
 - (void)bytes:(const void *)bytes length:(NSUInteger)length index:(NSUInteger)index stage:(uint32_t)stage {
@@ -832,6 +939,14 @@ static void waitForResource(id resource) {
   gCompositorFragmentBytesLength=length;
   memset(gCompositorFragmentBytes,0,sizeof(gCompositorFragmentBytes));
   if(bytes)memcpy(gCompositorFragmentBytes,bytes,MIN(length,sizeof(gCompositorFragmentBytes)));
+  if(index<8) {
+   gCompositorFragmentBytesLengths[index]=MIN(length,sizeof(gCompositorFragmentBytesTable[index]));
+   memset(gCompositorFragmentBytesTable[index],0,sizeof(gCompositorFragmentBytesTable[index]));
+   if(bytes)memcpy(gCompositorFragmentBytesTable[index],bytes,gCompositorFragmentBytesLengths[index]);
+   gCompositorFragmentBytesSet[index]=YES;
+   gCompositorFragmentBuffers[index]=nil;
+   gCompositorFragmentBufferSet[index]=NO;
+  }
  }
  [self check:nmb_encoder_set_bytes(_handle,stage,bytes,length,(uint32_t)index) what:"setBytes"];
 }
@@ -843,6 +958,13 @@ static void waitForResource(id resource) {
 - (void)updateFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:true];}
 - (void)waitForFence:(id<MTLFence>)fence {[self fence:fence stages:0 update:false];}
 - (void)offset:(NSUInteger)offset index:(NSUInteger)index stage:(uint32_t)stage {
+ // setVertexBufferOffset:/setFragmentBufferOffset: move the binding the app already made, so
+ // without tracking them the dump below reports the previous draw's offset and invents a
+ // buffer-index mismatch. Record the offset at the index the call names.
+ if(self.compositor && index<8) {
+  if(stage==1)gCompositorVertexOffsets[index]=offset;
+  if(stage==2)gCompositorFragmentOffsets[index]=offset;
+ }
  [self check:nmb_encoder_set_buffer_offset(_handle,stage,offset,(uint32_t)index) what:"setBufferOffset"];
 }
 @end
@@ -932,6 +1054,9 @@ static bool compositorOnlyMap(void) {
  if(enabled<0){const char *value=getenv("SWEETMTL_COMPOSITOR_ONLYMAP");enabled=value && *value && *value!='0';}
  return enabled!=0;
 }
+// The earlier "buffer index mismatch" came from untracked setVertexBufferOffset: the app moves a
+// shared buffer's binding after the card draw, and the trace reported the previous offset. The
+// map draw's own bindings are now recorded by SWEETMTL_MAPDIAG, so no rebind is attempted here.
 static bool compositorMapTextureBound(void) {
  for(unsigned i=0;i<8;i++) {
   NBTexture *candidate=gCompositorDrawTextures[i];
@@ -1006,6 +1131,98 @@ static void dumpCompositorMapGeometry(NBTexture *texture,unsigned slot) {
         wrote,(unsigned long)bytes);
  }
 }
+static NSString *compositorFloats(const uint8_t *p,NSUInteger n) {
+ NSMutableString *text=[NSMutableString string];
+ const NSUInteger count=MIN(n/4,(NSUInteger)48);
+ for(NSUInteger i=0;i<count;i++) {
+  float value=0;memcpy(&value,p+i*4,sizeof value);
+  [text appendFormat:@"%s%.3f",i?" ":"",value];
+ }
+ return text;
+}
+// SWEETMTL_MAPDIAG=1: what the draw actually has bound. The vertex trace proves one binding but
+// not which index the pipeline reads; these tables name every index, the fragment config (buffer
+// 0), the uniforms (buffer 1), the sampler, the texture slots and the index buffer, so a black map
+// is explained by the state the GPU saw rather than by a guess about the geometry.
+static void logCompositorMapDiag(NBTexture *texture,unsigned slot) {
+ (void)texture;
+ const char *env=getenv("SWEETMTL_MAPDIAG");
+ if(!env || !*env || *env=='0')return;
+ static std::atomic<uint64_t> logs;
+ if(logs.fetch_add(1)>=12)return;
+ NBLOG(@"native-metal: mapdiag pipeline %p slot %u v %@ [%@] vd %@ c %@ f %@ [%@]",
+       gCompositorDrawPipeline,slot,gCompositorDrawVertexName?:@"-",gCompositorDrawVertexConstants?:@"-",
+       gCompositorDrawVertexDescriptor?:@"-",gCompositorDrawColorAttachments?:@"-",
+       gCompositorDrawFragmentName?:@"-",gCompositorDrawFragmentConstants?:@"-");
+ for(unsigned i=0;i<8;i++) {
+  NBBuffer *buffer=gCompositorFragmentBuffers[i];
+  if(!buffer)continue;
+  const uint8_t *p=(const uint8_t *)[buffer contents];
+  const NSUInteger length=[buffer length],offset=gCompositorFragmentOffsets[i];
+  if(!p || offset>=length) {
+   NBLOG(@"native-metal: mapdiag frag buffer %u %p off %lu len %lu unreadable",i,(void *)buffer,
+         (unsigned long)offset,(unsigned long)length);
+   continue;
+  }
+  const NSUInteger bytes=MIN(length-offset,(NSUInteger)192);
+  NBLOG(@"native-metal: mapdiag frag buffer %u %p off %lu len %lu floats %@",i,(void *)buffer,
+        (unsigned long)offset,(unsigned long)length,compositorFloats(p+offset,bytes));
+ }
+ for(unsigned i=0;i<8;i++) {
+  if(!gCompositorFragmentBytesSet[i])continue;
+  const NSUInteger length=gCompositorFragmentBytesLengths[i];
+  NBLOG(@"native-metal: mapdiag frag bytes %u len %lu floats %@",i,(unsigned long)length,
+        compositorFloats(gCompositorFragmentBytesTable[i],length));
+ }
+ for(unsigned i=0;i<16;i++) {
+  NBSampler *sampler=gCompositorFragmentSamplers[i];
+  if(!sampler)continue;
+  NBLOG(@"native-metal: mapdiag frag sampler %u %p min %lu mag %lu mip %lu s %lu t %lu r %lu border %lu norm %d cmp %lu lod %.3f..%.3f",
+        i,(void *)sampler,(unsigned long)sampler.minFilter,(unsigned long)sampler.magFilter,
+        (unsigned long)sampler.mipFilter,(unsigned long)sampler.sAddress,(unsigned long)sampler.tAddress,
+        (unsigned long)sampler.rAddress,(unsigned long)sampler.borderColor,sampler.normalizedCoordinates,
+        (unsigned long)sampler.compareFunction,sampler.lodMinClamp,sampler.lodMaxClamp);
+ }
+ for(unsigned i=0;i<8;i++) {
+  NBTexture *candidate=gCompositorDrawTextures[i];
+  if(!candidate)continue;
+  IOSurfaceRef surface=candidate.surface;
+  NBLOG(@"native-metal: mapdiag frag texture %u id %u %zux%zu format %lu usage %llu surface %d",i,
+        surface?IOSurfaceGetID(surface):0,surface?IOSurfaceGetWidth(surface):0,surface?IOSurfaceGetHeight(surface):0,
+        (unsigned long)candidate.descriptor.format,(unsigned long long)candidate.descriptor.usage,surface!=nil);
+ }
+ // The vertex descriptor reads index 1, so 192 bytes cover four 48-byte vertices; the other
+ // indices are the matrices. The offset is the tracked setVertexBuffer/setVertexBufferOffset
+ // value, which is the state the runtime was given, not the last call of any index.
+ for(unsigned i=0;i<8;i++) {
+  NBBuffer *buffer=gCompositorVertexBuffers[i];
+  if(!buffer)continue;
+  const uint8_t *p=(const uint8_t *)[buffer contents];
+  const NSUInteger length=[buffer length],offset=gCompositorVertexOffsets[i];
+  if(!p || offset>=length)continue;
+  const NSUInteger bytes=MIN(length-offset,i==1?(NSUInteger)192:(NSUInteger)64);
+  NBLOG(@"native-metal: mapdiag vert buffer %u %p off %lu len %lu floats %@",i,(void *)buffer,
+        (unsigned long)offset,(unsigned long)length,compositorFloats(p+offset,bytes));
+ }
+ if(gCompositorIndexBuffer) {
+  const uint8_t *p=(const uint8_t *)[gCompositorIndexBuffer contents];
+  const NSUInteger length=[gCompositorIndexBuffer length],offset=gCompositorIndexOffset;
+  if(p && offset<length) {
+   const bool wide=gCompositorIndexType==MTLIndexTypeUInt32;
+   const NSUInteger stride=wide?4:2,count=MIN(gCompositorIndexCount,(NSUInteger)12);
+   NSMutableString *values=[NSMutableString string];
+   for(NSUInteger i=0;i<count;i++) {
+    const NSUInteger at=offset+i*stride;
+    if(at+stride>length)break;
+    const uint32_t value=wide?*(const uint32_t *)(p+at):*(const uint16_t *)(p+at);
+    [values appendFormat:@"%s%u",i?",":"",value];
+   }
+   NBLOG(@"native-metal: mapdiag indices %lu type %lu count %lu off %lu values %@",
+         (unsigned long)length,(unsigned long)gCompositorIndexType,(unsigned long)gCompositorIndexCount,
+         (unsigned long)offset,values);
+  }
+ }
+}
 static void logCompositorTrace(const char *kind,unsigned long count,long baseVertex);
 static void logCompositorMapsDraw(const char *kind,unsigned long count) {
  if(!compositorLogging() || !gCompositorMapsImported.load())return;
@@ -1020,6 +1237,10 @@ static void logCompositorMapsDraw(const char *kind,unsigned long count) {
  }
  const uint32_t texture=compositorTextureID(bound);
  if(!texture)return;
+ if(compositorMapReadback() && gMapReadbacks.load()<4) {
+  gMapReadbackTexture=bound;
+  gMapReadbackPending=YES;
+ }
  if(gCompositorMapsDrawLogs++<96) {
   const MTLScissorRect r=gCompositorLastScissor;
   const MTLViewport v=gCompositorLastViewport;
@@ -1029,6 +1250,7 @@ static void logCompositorMapsDraw(const char *kind,unsigned long count) {
         (unsigned long long)r.width,(unsigned long long)r.height,v.originX,v.originY,v.width,v.height);
  }
  if(gCompositorGeometryDumps.load()<4)dumpCompositorMapGeometry(bound,slot);
+ logCompositorMapDiag(bound,slot);
  // The map draw itself is usually not one of the sampled traces, so its quad is never logged.
  // SWEETMTL_MAPVERT=1 dumps the first 32 floats the vertex shader reads for the map draws.
  const char *mapVert=getenv("SWEETMTL_MAPVERT");
@@ -1120,7 +1342,16 @@ static void logCompositorTrace(const char *kind,unsigned long count,long baseVer
 @implementation NBRenderEncoder
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
  if(![(id)state isKindOfClass:[NBRenderPipeline class]]){[self.commandBuffer refuse:@"foreign render pipeline"];return;}
- if(self.compositor)gCompositorDrawPipeline=[(NBRenderPipeline *)state handle];
+ if(self.compositor) {
+  NBRenderPipeline *pipeline=(NBRenderPipeline *)state;
+  gCompositorDrawPipeline=[pipeline handle];
+  gCompositorDrawVertexName=pipeline.vertexName;
+  gCompositorDrawFragmentName=pipeline.fragmentName;
+  gCompositorDrawVertexConstants=pipeline.vertexConstants;
+  gCompositorDrawFragmentConstants=pipeline.fragmentConstants;
+  gCompositorDrawVertexDescriptor=pipeline.vertexDescriptorText;
+  gCompositorDrawColorAttachments=pipeline.colorAttachmentText;
+ }
  [self check:nmb_render_set_pipeline(self.handle,[(NBRenderPipeline *)state handle]) what:"setRenderPipelineState"];
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i {[self buffer:b offset:o index:i stage:1];}
@@ -1465,9 +1696,17 @@ static void scheduled(void *context);
   self.compositorWork=YES;
   gCompositorVertexBuffer=nil;gCompositorVertexOffset=0;gCompositorVertexBufferIndex=0;
   gCompositorVertexBytesLength=0;gCompositorFragmentBytesLength=0;
-  for(unsigned i=0;i<8;i++){gCompositorDrawTextures[i]=nil;gCompositorVertexBuffers[i]=nil;gCompositorVertexOffsets[i]=0;}
+  for(unsigned i=0;i<8;i++) {
+   gCompositorDrawTextures[i]=nil;gCompositorVertexBuffers[i]=nil;gCompositorVertexOffsets[i]=0;
+   gCompositorFragmentBuffers[i]=nil;gCompositorFragmentOffsets[i]=0;gCompositorFragmentBufferSet[i]=NO;
+   gCompositorFragmentBytesLengths[i]=0;gCompositorFragmentBytesSet[i]=NO;
+  }
+  for(unsigned i=0;i<16;i++)gCompositorFragmentSamplers[i]=nil;
   gCompositorIndexBuffer=nil;gCompositorIndexOffset=0;gCompositorIndexCount=0;gCompositorIndexType=MTLIndexTypeUInt16;
   gCompositorDrawPipeline=nullptr;
+  gCompositorDrawVertexName=nil;gCompositorDrawFragmentName=nil;
+  gCompositorDrawVertexConstants=nil;gCompositorDrawFragmentConstants=nil;
+  gCompositorDrawVertexDescriptor=nil;gCompositorDrawColorAttachments=nil;
   id passTarget=d.colorAttachments[0].texture;
   gCompositorPassTarget=([passTarget isKindOfClass:[NBTexture class]] && [(NBTexture *)passTarget surface])?
     IOSurfaceGetID([(NBTexture *)passTarget surface]):0;
@@ -1754,7 +1993,7 @@ struct NBCost {
 };
 // One journal line of a render pipeline creation begun at `began` (microseconds), `refused` its refusal or null. The label is the
 // caller's name for the pipeline (QuartzCore's: its spec's encoded name).
-static void journalRenderPipeline(MTLRenderPipelineDescriptor *d,uint64_t began,const char *refused,const std::string &cost) {
+static void journalRenderPipeline(MTLRenderPipelineDescriptor *d,uint64_t began,const char *refused,const std::string &cost,NmbRenderPipeline *handle) {
  if(gJournalPath.empty())return;
  const uint64_t ended=nowUs();uint64_t tid=0;pthread_threadid_np(nullptr,&tid);
  char head[256];
@@ -1764,6 +2003,8 @@ static void journalRenderPipeline(MTLRenderPipelineDescriptor *d,uint64_t began,
  std::string line=head;
  line+=cost;
  line+=" label=";line+=d.label.length?d.label.UTF8String:"-";
+ snprintf(head,sizeof head," pipe=%p",(void *)handle);
+ line+=head;
  for(unsigned i=0;i<8;i++) {
   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];if(a.pixelFormat==MTLPixelFormatInvalid)continue;
   snprintf(head,sizeof head," c%u=%lu:%lu:%d:%lu:%lu:%lu:%lu:%lu:%lu",i,(unsigned long)a.pixelFormat,(unsigned long)a.writeMask,(int)a.blendingEnabled,
@@ -2276,9 +2517,37 @@ static char sweetMemoryOwnerKey;
  const NmbPipelineOptions creation={(uint64_t)options,archives.data(),archives.size()};
  const uint64_t pipelineBegan=nowUs();const NBCost costBegan=NBCost::now();
  NmbRenderPipeline *handle=nmb_render_pipeline_new_with_options(gDevice,p,&creation);delete p;gTimePipeline.add(pipelineBegan);
- journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),gJournalPath.empty()?std::string():NBCost::now().since(costBegan));
+ journalRenderPipeline(d,pipelineBegan,handle?nullptr:nmb_last_error(),gJournalPath.empty()?std::string():NBCost::now().since(costBegan),handle);
  if(!handle)return failWith<id<MTLRenderPipelineState>>(error,@"render pipeline",nil);
- NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
+ NBRenderPipeline *state=[NBRenderPipeline new];state.handle=handle;
+ // The diagnostic strings cost an allocation per pipeline; keep them only for the run that reads
+ // them. The map pipeline is created long before the map draw, so the env is already loaded.
+ const char *mapDiag=getenv("SWEETMTL_MAPDIAG");
+ if(mapDiag && *mapDiag && *mapDiag!='0') {
+  NBFunction *vertex=[(id)d.vertexFunction isKindOfClass:[NBFunction class]]?(NBFunction *)d.vertexFunction:nil;
+  NBFunction *fragment=[(id)d.fragmentFunction isKindOfClass:[NBFunction class]]?(NBFunction *)d.fragmentFunction:nil;
+  state.vertexName=vertex.name;
+  state.fragmentName=fragment?fragment.name:nil;
+  state.vertexConstants=vertex?[NSString stringWithUTF8String:vertex.constantsText.c_str()]:nil;
+  state.fragmentConstants=fragment?[NSString stringWithUTF8String:fragment.constantsText.c_str()]:nil;
+  NSMutableString *descriptor=[NSMutableString string];
+  MTLVertexDescriptor *v=d.vertexDescriptor;
+  if(v)for(unsigned i=0;i<31;i++) {
+   MTLVertexAttributeDescriptor *a=v.attributes[i];if(a.format==MTLVertexFormatInvalid)continue;
+   MTLVertexBufferLayoutDescriptor *l=v.layouts[a.bufferIndex<31?a.bufferIndex:0];
+   [descriptor appendFormat:@"a%u=%lu:%lu:%lu:%lu:%lu:%lu ",i,(unsigned long)a.format,(unsigned long)a.offset,
+    (unsigned long)a.bufferIndex,(unsigned long)l.stride,(unsigned long)l.stepFunction,(unsigned long)l.stepRate];
+  }
+  state.vertexDescriptorText=descriptor;
+  NSMutableString *colors=[NSMutableString string];
+  for(unsigned i=0;i<8;i++) {
+   MTLRenderPipelineColorAttachmentDescriptor *a=d.colorAttachments[i];if(a.pixelFormat==MTLPixelFormatInvalid)continue;
+   [colors appendFormat:@"c%u=%lu:%lu:%d:%lu:%lu ",i,(unsigned long)a.pixelFormat,(unsigned long)a.writeMask,
+    (int)a.blendingEnabled,(unsigned long)a.sourceRGBBlendFactor,(unsigned long)a.destinationRGBBlendFactor];
+  }
+  state.colorAttachmentText=colors;
+ }
+ gPipelines++;if(error)*error=nil;return (id<MTLRenderPipelineState>)state;
 }
 - (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error {
  if(d.url && !d.url.isFileURL){if(error)*error=nbError(@"a file URL is required");return nil;}
@@ -2296,7 +2565,12 @@ static char sweetMemoryOwnerKey;
      (uint64_t)d.borderColor,(uint64_t)d.normalizedCoordinates,d.maxAnisotropy,(uint64_t)d.compareFunction,(uint64_t)d.lodAverage,d.lodMinClamp,d.lodMaxClamp};
  NmbSampler *handle=nmb_sampler_new(gDevice,&s);
  if(!handle){NBLOG(@"native-metal: sampler refused: %@",lastError());return nil;}
- NBSampler *sampler=[NBSampler new];sampler.handle=handle;return (id<MTLSamplerState>)sampler;
+ NBSampler *sampler=[NBSampler new];sampler.handle=handle;
+ sampler.minFilter=d.minFilter;sampler.magFilter=d.magFilter;sampler.mipFilter=d.mipFilter;
+ sampler.sAddress=d.sAddressMode;sampler.tAddress=d.tAddressMode;sampler.rAddress=d.rAddressMode;
+ sampler.borderColor=d.borderColor;sampler.normalizedCoordinates=d.normalizedCoordinates;
+ sampler.compareFunction=d.compareFunction;sampler.lodMinClamp=d.lodMinClamp;sampler.lodMaxClamp=d.lodMaxClamp;
+ return (id<MTLSamplerState>)sampler;
 }
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)d {
  auto face=[](MTLStencilDescriptor *s)->NmbStencil {
