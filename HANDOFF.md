@@ -5,6 +5,40 @@ Last updated **2026-11-29** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: the map frame is presented, then a grey clear replaces it (2026-11-29)
+
+- **Build tested.** `8d5aadc` installed over Wi-Fi after pull-back verification: `SweetMetal2`
+  `0ffe3ea7...` (21,688,000 bytes) and `libvulkan_freedreno.dylib` `8251bf22...`
+  (17,294,896 bytes). The pipeline caches (`/var/local/m2v-cache/backboardd/v1`,
+  `/var/local/m2v-cache/Maps/v1`) were renamed aside before `backboardd` restarted, so the
+  `destfix` line fired on a fresh map specialization.
+- **DESTFIX works.** `backboardd` logged
+  `destfix fixed_frag_lph_cph fc_dest_count 0 -> 1`; `mapreadback status 4` read
+  `mean 33.0 57.0 130.0` (map), and the user saw the map at launch with `PRESENT=wait`.
+  The NaN theory was right.
+- **The remaining black is a present-order problem, not the shader.** With
+  `PRESENT=wait` the app presents eight frames and then goes idle (Maps CPU stops at
+  4.07 s, `backboardd` keeps redrawing). The present order is
+  `119(grey) 120(grey) 119(grey) 121(map) 120(grey) 119(grey) 121(map) 120(grey)`.
+  The compositor imports `121` with mean `124.2 63.5 32.4` (map) and `119/120` with
+  mean `47.0 45.0 43.0` (the `VKMapView` backing colour, linear `0.024 0.026 0.028`).
+  The last present is grey, so the layer's image queue ends on the clear and the display
+  is black. `VKMapView` owns a `CABackingStore` at 1125x2436 with that same grey, so the
+  grey frames are the app clearing the map layer to the view background, not the compositor.
+- **Fix under test: `SWEETMTL_MAPKEEP=1`.** In `presentDrawableDirect` (wait mode only,
+  after the command buffer completes) the frontend probes the 1125x2436 drawable with
+  `surfaceMean`; a frame with mean blue > 80 is retained as `gLastMapDrawable` and presented
+  normally. A later frame without map colour is not presented at all, so the layer keeps the
+  last map image. Logs `mapkeep map surface N mean ...` and
+  `mapkeep skip grey surface N mean ...` (first 12 each). Host `clang -fsyntax-only`
+  passes. This is a test knob, not a general compositor fix: the retained drawable can still
+  be recycled during a long pan, and UI-only frames on the map layer are skipped.
+- **Next test.** Install the new artifact, set `SWEETMTL_MAPKEEP=1` and
+  `SWEETMTL_PRESENT=wait`, truncate `/var/local/mtl2.log` and the display/drawable raws,
+  restart `backboardd`, launch Maps. Success = the map stays filled after the location
+  alert, with the card at row 1461. Then pan and check whether the map tracks the gesture
+  or the kept frame goes stale.
+
 ### Maps: the map draw's `fc_dest_count=0` turns its output into NaN (2026-11-29)
 
 - **New observation.** With `ONLYMAP` (and, per the user, with every other configuration) the

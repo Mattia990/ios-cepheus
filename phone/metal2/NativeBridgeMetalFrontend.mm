@@ -2674,10 +2674,13 @@ static void adoptMetalProtocols(void) {
 // and whether it presents the same surface the resolve probe reads. The wrappers call the original methods.
 static IMP gOriginalDrawablePresent,gOriginalDrawablePresentAtTime,gOriginalDrawablePresentAfterMinimumDuration;
 static std::atomic<uint64_t> gDirectPresents;
-static uint32_t drawableSurfaceID(id drawable) {
+static IOSurfaceRef drawableSurface(id drawable) {
  id texture=[(id)drawable texture];   // CAMetalDrawable's texture, not in the MTLDrawable protocol
- if(![texture isKindOfClass:[NBTexture class]])return 0;
- IOSurfaceRef surface=((NBTexture *)texture).surface;
+ if(![texture isKindOfClass:[NBTexture class]])return nil;
+ return ((NBTexture *)texture).surface;
+}
+static uint32_t drawableSurfaceID(id drawable) {
+ IOSurfaceRef surface=drawableSurface(drawable);
  return surface?IOSurfaceGetID(surface):0;
 }
 // The drawable's layer is what the window server composites. Its geometry and visibility say whether a
@@ -3758,6 +3761,42 @@ static int presentHoldMs(void) {
  }
  return hold;
 }
+// Maps alternates map frames with uniform background clears on the same CAMetalLayer. The app then
+// goes idle, so whichever frame is presented last is what the window server keeps sampling: a clear
+// leaves the map black even though the previous frame held the map. SWEETMTL_MAPKEEP=1 probes the
+// completed drawable, retains the last map-coloured one and skips presenting a uniform clear, so the
+// layer's image queue keeps the map. Only meaningful with SWEETMTL_PRESENT=wait, where the GPU work is
+// complete before the probe runs.
+static id gLastMapDrawable;
+static std::atomic<uint64_t> gMapKeepLogs;
+static bool mapKeepEnabled(void) {
+ static int enabled=-1;
+ if(enabled<0) {
+  const char *value=getenv("SWEETMTL_MAPKEEP");
+  const char *name=getprogname();
+  // Never filter the compositor's own display presents: only the app's map layer alternates clears.
+  const bool compositor=name && (!strcmp(name,"backboardd") || !strcmp(name,"SpringBoard"));
+  enabled=value && *value && *value!='0' && !compositor;
+ }
+ return enabled!=0;
+}
+static bool mapKeepSkipPresent(id drawable) {
+ if(!mapKeepEnabled())return false;
+ IOSurfaceRef surface=drawableSurface(drawable);
+ if(!surface)return false;
+ if(IOSurfaceGetWidth(surface)!=1125 || IOSurfaceGetHeight(surface)!=2436)return false;
+ double mean[3]={-1,-1,-1};
+ if(!surfaceMean(surface,mean))return false;
+ const uint64_t n=gMapKeepLogs++;
+ if(mean[0]>80.0) {
+  gLastMapDrawable=drawable;
+  if(n<12)NBLOG(@"native-metal: mapkeep map surface %u mean %.1f %.1f %.1f",IOSurfaceGetID(surface),mean[0],mean[1],mean[2]);
+  return false;
+ }
+ if(!gLastMapDrawable)return false;
+ if(n<12)NBLOG(@"native-metal: mapkeep skip grey surface %u mean %.1f %.1f %.1f",IOSurfaceGetID(surface),mean[0],mean[1],mean[2]);
+ return true;
+}
 // Core Animation transactions are per-thread; a completion thread has no run loop to commit an
 // implicit one, so an explicit begin/commit is what lets a presentsWithTransaction layer update.
 static void presentInTransaction(void (^present)(void)) {
@@ -3847,6 +3886,7 @@ static void presentDrawableDirect(id drawable,const char *kind,void (^present)(v
   } else if(presentCount<8) {
    NBLOG(@"native-metal: present %llu had no command buffer to wait for",presentCount);
   }
+  if(mapKeepSkipPresent(drawable))return;
   afterPresent();
   const int hold=strcmp(getprogname(),"backboardd")?presentHoldMs():0;
   if(hold>0) {
