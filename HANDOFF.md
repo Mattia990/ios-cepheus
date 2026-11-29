@@ -5,6 +5,69 @@ Last updated **2026-11-29** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: the map draw's `fc_dest_count=0` turns its output into NaN (2026-11-29)
+
+- **New observation.** With `ONLYMAP` (and, per the user, with every other configuration) the
+  panel shows a horizontal band of map that moves down while touching. The compositor imports
+  the map drawable with mean `124.8 62.9 32.4` and draws it full-screen into display targets
+  264/265, yet the display dumps are black. The sampled image is therefore correct and the
+  fragment output is what is wrong.
+- **The shader's own predicate.** The map specialization
+  (`PBGRAXm_TimgA2Xhf_Ixrg`, `fixed_frag_lph_cph`) carries `fc_dest_count=0`,
+  `fc_dest_index=0`, `fc_memoryless_index0=0`, `fc_memoryless_index1=0` and
+  `fc_framebuffer_fetch=1`. In `_GLOBAL__sub_I_ogl_metal_uber.metal`, that exact combination
+  makes `has_dest_0` false: the `dest_index==0` branch tests
+  `dest_count != 0 || memoryless_index0 == 1`, falls through to
+  `memoryless_index1 == 1`, and all three are false. The fragment function then selects
+  `splat (half +qnan)` for output 0 (`%220`), and the framebuffer-fetch path returns it
+  (`%280 = %220`, `%278 = %226`). The visible card pipeline uses the same fragment function
+  with `fc_dest_count=1`, so its `has_dest_0` is true and its output is real colour.
+- **The app really sets 0.** The journal's `S` lines show 8,160 `fixed_frag_lph_cph`
+  specializations with `fc_dest_count:49:00` and 2,705 with `:49:01`; the map's exact
+  constant set (image_function0=1, has_image_0A=1, texture_function=1, dest_count=0) is the
+  one above, not a runtime default.
+- **Fix under test.** `NativeBridgeMetalFrontend.mm` now rewrites `fc_dest_count` 0 -> 1
+  only for `fixed_frag_lph_cph` specializations with `fc_image_function0=1`,
+  `fc_has_image_0A=1`, `fc_texture_function=1` and `fc_dest_count=0` (the map's exact
+  combination), gated by `SWEETMTL_DESTFIX=1`. Every other specialization keeps its
+  constants. Host `clang -fsyntax-only` against the macOS SDK passes.
+- **Next test.** Build/install this frontend, set `/var/local/mtl2-env` to the block below
+  (`ONLYMAP=0` so the other layers composite normally), truncate `/var/local/mtl2.log` and
+  the old display/drawable raws, restart `backboardd`, launch Maps, then pan. Success = the
+  map fills rows 132-1460 with the Favorites card at 1461+. If the area is still black, the
+  next build adds a `MAPTARGET` readback of the pass target immediately after the map draw
+  to separate "draw wrote black" from "a later pass erased it".
+- **Env for the run.**
+  ```
+  SWEETMTL_DUMP_DISPLAY=1
+  SWEETMTL_DUMP_DRAWABLE=1
+  SWEETMTL_PRESENT=immediate
+  SWEETMTL_TX=0
+  SWEETMTL_LAYERS=1
+  SWEETMTL_SNAP=1
+  SWEETMTL_COMPOSITOR=1
+  SWEETMTL_KILLANIM=0
+  SWEETMTL_KILLGEOM=1
+  SWEETMTL_SNAPEVERY=0
+  SWEETMTL_HOLD=0
+  SWEETMTL_INTROSPECT=1
+  SWEETMTL_CLEARBG=2
+  SWEETMTL_COMPDUMP=0
+  SWEETMTL_MAPVERT=0
+  SWEETMTL_MAPDIAG=0
+  SWEETMTL_MAPREADBACK=0
+  SWEETMTL_COMPOSITOR_ONLYMAP=0
+  SWEETMTL_DESTFIX=1
+  SWEETMTL_CONTEXTFIX=0
+  SWEETMTL_SHEETFIX=0
+  SWEETMTL_TREE=0
+  SWEETMTL_VIEWS=0
+  ```
+- **Phone state before this run.** Maps 5832, `backboardd` 5705, `SpringBoard` 5707; the
+  ONLYMAP env is still installed and `/var/local/mtl2.log` and the display raws were not
+  truncated after that run; battery last seen 29%, `IsCharging=No`. Kill Maps and truncate
+  the log and old raws before installing.
+
 ### Maps: the map quad is at 2544, and the next build measures the draw's real state (2026-11-29)
 
 - **The "map quad at 1392" finding was a misread; the map quad is at shared-buffer offset
