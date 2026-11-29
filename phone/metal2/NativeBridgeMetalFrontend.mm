@@ -2973,11 +2973,19 @@ static void clearMapBackdrop(id drawable) {
 // keeps the sheet card while removing the black cover. SWEETMTL_TREE=<depth> dumps the layer
 // tree from the timer at 10 s and 24 s.
 //
-// =8 is the hide-only fix the tree dump pointed at: the cover is a set of leaf layers at y=44
-// (a 321x734 container and two 375x443 backdrops). The container's own backgroundColor is
-// none (the black is the backdrop), so the frame is the discriminator, not the color. Hiding
-// only the 321x734 container already showed the map for 12 s; =8 hides every leaf at that
-// frame from tick 0 and never unhides it, so the card (y=487) stays.
+// =8 hid the y=44 leaves; the 24 s tree shows their backgroundColor is the monochrome color
+// ( 0 0 ), fully transparent, so they were never the cover. =9 hid the huge 1125x2436 layers;
+// they are shadows with the same transparent ( 0 0 ) color. Both results were negative.
+//
+// The real cover is the third sublayer of the map content container (375x812, masks 1): the
+// container has the map hosting layer, the huge tile layer, and a third full-screen leaf with
+// no contents and no background. The dump order is back-to-front, so that leaf draws over the
+// map. It is not at y=44 and not huge, which is why =8/=9 never touched it. =12 hides every
+// full-screen leaf that is a sibling of the map branch while walking up from the MetalLayer:
+// the third leaf and the y=44 leaves go, the 178068 tile layer is skipped, and the map hosting
+// layer, the controls branch (a sibling higher up) and the card (another branch) stay. =10
+// instead makes the sheet's presentation container and its private dimming view transparent;
+// =11 does both.
 static __unsafe_unretained id gSheetTimerMapLayer;   // owned by the app's layer tree
 static dispatch_source_t gSheetTimerSource;
 static std::atomic<bool> gSheetTimerStarted;
@@ -3014,6 +3022,150 @@ static void dumpSheetTree(void) {
  unsigned budget=800;
  NBLOG(@"native-metal: sheet tree dump depth %u root %@",maxDepth,root?NSStringFromClass([root class]):@"nil");
  dumpSheetLayerTree(root,0,maxDepth,&budget);
+}
+// The layer dump names the frames but not the views behind them. SWEETMTL_VIEWS=<depth> walks
+// the window's UIView tree from the map layer's delegate and logs each view's window frame,
+// hidden/alpha/background and backing layer class, then the view-controller chain and the
+// presentation controller's detents. The map view's safe-area/edge insets are logged from its
+// responder chain: a bottom inset as tall as the sheet is what would clip the map to the
+// status bar even after every black cover layer is hidden.
+typedef struct { double top,left,bottom,right; } NBInsets;
+static NSString *rectText(CGRect r) {
+ return [NSString stringWithFormat:@"{{%.0f, %.0f}, {%.0f, %.0f}}",r.origin.x,r.origin.y,r.size.width,r.size.height];
+}
+static id viewGet(id view,NSString *key) {
+ return view && [view respondsToSelector:NSSelectorFromString(key)]?[view valueForKey:key]:nil;
+}
+static CGRect viewBounds(id view) {
+ if(!view || ![view respondsToSelector:NSSelectorFromString(@"bounds")])return CGRectZero;
+ return ((CGRect(*)(id,SEL))objc_msgSend)(view,NSSelectorFromString(@"bounds"));
+}
+static CGRect viewFrameInWindow(id view,id window) {
+ if(!view)return CGRectZero;
+ SEL sel=NSSelectorFromString(@"convertRect:toView:");
+ if(window && [view respondsToSelector:sel])
+  return ((CGRect(*)(id,SEL,CGRect,id))objc_msgSend)(view,sel,viewBounds(view),window);
+ return viewBounds(view);
+}
+static void logViewInsets(id view,NSString *key) {
+ if(!view || ![view respondsToSelector:NSSelectorFromString(key)])return;
+ NBInsets in=((NBInsets(*)(id,SEL))objc_msgSend)(view,NSSelectorFromString(key));
+ NBLOG(@"native-metal: view %@ %@ %.1f %.1f %.1f %.1f",
+       NSStringFromClass([view class]),key,in.top,in.left,in.bottom,in.right);
+}
+static void dumpViewTree(id view,unsigned depth,unsigned maxDepth,unsigned *budget,id window) {
+ if(!view || depth>maxDepth || *budget==0)return;
+ --*budget;
+ id layer=viewGet(view,@"layer");
+ NBLOG(@"native-metal: view %u %@ frame %@ hidden %@ alpha %@ bg %@ layer %@",
+       depth,NSStringFromClass([view class]),rectText(viewFrameInWindow(view,window)),
+       viewGet(view,@"hidden"),viewGet(view,@"alpha"),viewGet(view,@"backgroundColor"),
+       layer?NSStringFromClass([layer class]):@"nil");
+ NSArray *subs=viewGet(view,@"subviews");
+ if([subs isKindOfClass:[NSArray class]])
+  for(NSUInteger i=0;i<subs.count && *budget>0;i++)dumpViewTree(subs[i],depth+1,maxDepth,budget,window);
+}
+static void dumpViewControllerTree(id vc,unsigned depth,unsigned maxDepth,unsigned *budget) {
+ if(!vc || depth>maxDepth || *budget==0)return;
+ --*budget;
+ id view=viewGet(vc,@"view");
+ id pc=viewGet(vc,@"presentationController");
+ NBLOG(@"native-metal: vc %u %@ view %@ pc %@ detents %@ selected %@",
+       depth,NSStringFromClass([vc class]),view?rectText(viewBounds(view)):@"nil",
+       pc?NSStringFromClass([pc class]):@"nil",pc?viewGet(pc,@"detents"):@"nil",
+       pc?viewGet(pc,@"selectedDetentIdentifier"):@"nil");
+ NSArray *kids=viewGet(vc,@"childViewControllers");
+ if([kids isKindOfClass:[NSArray class]])for(id k in kids)dumpViewControllerTree(k,depth+1,maxDepth,budget);
+ id presented=viewGet(vc,@"presentedViewController");
+ if(presented)dumpViewControllerTree(presented,depth+1,maxDepth,budget);
+}
+static void dumpSheetViews(void) {
+ const char *env=getenv("SWEETMTL_VIEWS");
+ if(!env || !*env || *env=='0')return;
+ unsigned maxDepth=(unsigned)atoi(env);
+ if(maxDepth<1 || maxDepth>10)maxDepth=8;
+ id mapLayer=gSheetTimerMapLayer;
+ id mapView=viewGet(mapLayer,@"delegate");
+ id window=viewGet(mapView,@"window");
+ if(!window) {
+  Class app=NSClassFromString(@"UIApplication");
+  id shared=app?((id(*)(id,SEL))objc_msgSend)(app,NSSelectorFromString(@"sharedApplication")):nil;
+  window=viewGet(shared,@"keyWindow");
+ }
+ NBLOG(@"native-metal: sheet views map %@ window %@",
+       mapView?NSStringFromClass([mapView class]):@"nil",window?NSStringFromClass([window class]):@"nil");
+ if(window) {
+  unsigned budget=400;
+  dumpViewTree(window,0,maxDepth,&budget,window);
+  unsigned vcbudget=80;
+  dumpViewControllerTree(viewGet(window,@"rootViewController"),0,8,&vcbudget);
+ }
+ id chain=mapView;
+ for(unsigned i=0;i<10 && chain;i++) {
+  NBLOG(@"native-metal: map responder %u %@",i,NSStringFromClass([chain class]));
+  logViewInsets(chain,@"safeAreaInsets");
+  logViewInsets(chain,@"additionalSafeAreaInsets");
+  logViewInsets(chain,@"edgeInsets");
+  chain=viewGet(chain,@"nextResponder");
+ }
+}
+// =10 is the container fix: the sheet's presentation container is full-screen and opaque, and
+// its backing store is black even though its backgroundColor is none. Hide the private dimming
+// view and make the container's view/layer transparent, leaving the card (a subview) alone.
+// The map's own window/root view is never touched: only UIPresentationController containers are.
+static void clearPresentationController(id pc,unsigned depth) {
+ if(!pc)return;
+ id container=viewGet(pc,@"containerView");
+ id presented=viewGet(pc,@"presentedView");
+ id dimming=nil;
+ @try { dimming=[pc valueForKey:@"dimmingView"]; } @catch(id exception) { dimming=nil; }
+ static std::atomic<uint64_t> pcLogs;
+ if(pcLogs.fetch_add(1)<24)
+  NBLOG(@"native-metal: sheet pc %u %@ container %@ %@ dimming %@ %@ presented %@ %@",
+        depth,NSStringFromClass([pc class]),
+        container?NSStringFromClass([container class]):@"nil",
+        container?rectText(viewFrameInWindow(container,nil)):@"nil",
+        dimming?NSStringFromClass([dimming class]):@"nil",
+        dimming?rectText(viewFrameInWindow(dimming,nil)):@"nil",
+        presented?NSStringFromClass([presented class]):@"nil",
+        presented?rectText(viewFrameInWindow(presented,nil)):@"nil");
+ if(container) {
+  ((void(*)(id,SEL,id))objc_msgSend)(container,NSSelectorFromString(@"setBackgroundColor:"),nil);
+  ((void(*)(id,SEL,BOOL))objc_msgSend)(container,NSSelectorFromString(@"setOpaque:"),NO);
+  id layer=viewGet(container,@"layer");
+  if(layer) {
+   ((void(*)(id,SEL,id))objc_msgSend)(layer,NSSelectorFromString(@"setBackgroundColor:"),nil);
+   ((void(*)(id,SEL,BOOL))objc_msgSend)(layer,NSSelectorFromString(@"setOpaque:"),NO);
+   ((void(*)(id,SEL,id))objc_msgSend)(layer,NSSelectorFromString(@"setContents:"),nil);
+  }
+ }
+ if(dimming) {
+  ((void(*)(id,SEL,BOOL))objc_msgSend)(dimming,NSSelectorFromString(@"setHidden:"),YES);
+  ((void(*)(id,SEL,double))objc_msgSend)(dimming,NSSelectorFromString(@"setAlpha:"),0.0);
+ }
+}
+static void clearPresentationFromVC(id vc,unsigned depth,unsigned *budget) {
+ if(!vc || depth>8 || *budget==0)return;
+ --*budget;
+ clearPresentationController(viewGet(vc,@"presentationController"),depth);
+ NSArray *kids=viewGet(vc,@"childViewControllers");
+ if([kids isKindOfClass:[NSArray class]])
+  for(id kid in kids)clearPresentationFromVC(kid,depth+1,budget);
+ id presented=viewGet(vc,@"presentedViewController");
+ if(presented)clearPresentationFromVC(presented,depth+1,budget);
+}
+static void clearSheetPresentation(void) {
+ id mapView=viewGet(gSheetTimerMapLayer,@"delegate");
+ id window=viewGet(mapView,@"window");
+ if(!window) {
+  Class app=NSClassFromString(@"UIApplication");
+  id shared=app?((id(*)(id,SEL))objc_msgSend)(app,NSSelectorFromString(@"sharedApplication")):nil;
+  window=viewGet(shared,@"keyWindow");
+ }
+ id root=viewGet(window,@"rootViewController");
+ if(!root)return;
+ unsigned budget=64;
+ clearPresentationFromVC(root,0,&budget);
 }
 static void clearSheetCoverDescendants(id layer,unsigned depth,unsigned *cleared) {
  if(!layer || depth>4)return;
@@ -3057,13 +3209,84 @@ static void hideSheetBackdropLeaves(id layer,unsigned depth,unsigned *hidden) {
  }
  for(NSUInteger i=0;i<count;i++)hideSheetBackdropLeaves(sublayers[i],depth+1,hidden);
 }
+// The map content container (375x812, masks 1) has three sublayers: the map hosting layer, the
+// huge tile layer, and a third full-screen leaf with no contents. The dump order is back-to-front,
+// so that third leaf draws over the map. It is not at y=44 and not huge, so =8/=9 never touched
+// it. =12 hides every full-screen leaf that is a sibling of the map branch, walking up from the
+// MetalLayer: the third leaf and the y=44 leaves go, the 178068 tile layer is skipped, and the
+// map hosting layer, the controls branch (a sibling higher up) and the card (another branch)
+// stay.
+static void hideMapOverlaySiblings(id mapLayer,unsigned *hidden) {
+ id layer=mapLayer;
+ for(unsigned depth=0;depth<16 && layer;depth++) {
+  id parent=[layer valueForKey:@"superlayer"];
+  if(!parent)break;
+  NSArray *sublayers=[parent valueForKey:@"sublayers"];
+  if([sublayers isKindOfClass:[NSArray class]] && sublayers.count>1) {
+   NSValue *parentFrameValue=[parent valueForKey:@"frame"];
+   CGRect parentFrame={{0,0},{0,0}};
+   if([parentFrameValue isKindOfClass:[NSValue class]])[parentFrameValue getValue:&parentFrame];
+   if(parentFrame.size.width>=300 && parentFrame.size.height>=600) {
+    for(id sibling in sublayers) {
+     if(sibling==layer)continue;
+     NSValue *frameValue=[sibling valueForKey:@"frame"];
+     CGRect frame={{0,0},{0,0}};
+     if([frameValue isKindOfClass:[NSValue class]])[frameValue getValue:&frame];
+     NSArray *kids=[sibling valueForKey:@"sublayers"];
+     const NSUInteger kidCount=[kids isKindOfClass:[NSArray class]]?kids.count:0;
+     // Skip the 178068x178068 tile layer: it is the map's tile store, not a cover. The
+     // third leaf is a normal full-screen layer (375x812), and so are the y=44 leaves.
+     if(kidCount==0 && frame.size.width>=300 && frame.size.height>=600 &&
+        frame.size.width<=2000 && frame.size.height<=3000) {
+      ((void(*)(id,SEL,BOOL))objc_msgSend)(sibling,NSSelectorFromString(@"setHidden:"),YES);
+      ++*hidden;
+      if(gSheetTimerLogs.fetch_add(1)<24) {
+       id delegate=[sibling valueForKey:@"delegate"];
+       NBLOG(@"native-metal: sheet timer hid map overlay depth %u %@ frame %@ bg %@ contents %@ delegate %@",
+             depth,NSStringFromClass([sibling class]),layerValue(sibling,@"frame"),
+             layerColor(sibling),layerContents(sibling),
+             delegate?NSStringFromClass([delegate class]):@"nil");
+      }
+     }
+    }
+   }
+  }
+  layer=parent;
+ }
+}
+static void hideSheetCoverLayers(id layer,unsigned depth,unsigned *hidden) {
+ if(!layer || depth>14)return;
+ NSArray *sublayers=[layer valueForKey:@"sublayers"];
+ const NSUInteger count=[sublayers isKindOfClass:[NSArray class]]?sublayers.count:0;
+ NSValue *frameValue=[layer valueForKey:@"frame"];
+ CGRect frame={{0,0},{0,0}};
+ if([frameValue isKindOfClass:[NSValue class]])[frameValue getValue:&frame];
+ id color=[layer respondsToSelector:NSSelectorFromString(@"backgroundColor")]?[layer valueForKey:@"backgroundColor"]:nil;
+ const bool leafCover=count==0 && frame.origin.y>=40 && frame.origin.y<100 &&
+   frame.size.width>=300 && frame.size.height>=200;
+ const bool hugeCover=frame.size.width>=900 && frame.size.height>=1800 && color;
+ if(leafCover || hugeCover) {
+  ((void(*)(id,SEL,BOOL))objc_msgSend)(layer,NSSelectorFromString(@"setHidden:"),YES);
+  ++*hidden;
+  if(gSheetTimerLogs.fetch_add(1)<24) {
+   id delegate=[layer valueForKey:@"delegate"];
+   NBLOG(@"native-metal: sheet timer hid cover depth %u %@ frame %@ bg %@ delegate %@",
+         depth,NSStringFromClass([layer class]),layerValue(layer,@"frame"),layerColor(layer),
+         delegate?NSStringFromClass([delegate class]):@"nil");
+  }
+ }
+ if(!count)return;
+ for(NSUInteger i=0;i<count;i++)hideSheetCoverLayers(sublayers[i],depth+1,hidden);
+}
 static void sheetTimerTick(void) {
  const char *value=getenv("SWEETMTL_SHEETFIX");
- if(!value || (value[0]!='7' && value[0]!='8'))return;
+ if(!value || !*value)return;
+ const int mode=atoi(value);
+ if(mode!=7 && mode!=8 && mode!=9 && mode!=10 && mode!=11 && mode!=12)return;
  id mapLayer=gSheetTimerMapLayer;
  if(!mapLayer)return;
  const uint64_t tick=gSheetTimerTicks.fetch_add(1);
- if(value[0]=='8') {
+ if(mode>=8) {
   id root=mapLayer;
   for(unsigned depth=0;depth<16 && root;depth++) {
    id superlayer=[root valueForKey:@"superlayer"];
@@ -3071,12 +3294,20 @@ static void sheetTimerTick(void) {
    root=superlayer;
   }
   unsigned hidden=0;
-  hideSheetBackdropLeaves(root,0,&hidden);
+  if(mode==8)hideSheetBackdropLeaves(root,0,&hidden);
+  else hideSheetCoverLayers(root,0,&hidden);
+  unsigned overlay=0;
+  if(mode==11 || mode==12)hideMapOverlaySiblings(mapLayer,&overlay);
+  if(mode==10 || mode==11)clearSheetPresentation();
   Class transaction=NSClassFromString(@"CATransaction");
   if(transaction)((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"flush"));
   if(tick==0 || tick==40 || tick==96)
-   NBLOG(@"native-metal: sheet timer hide-only tick %llu hidden %u",(unsigned long long)tick,hidden);
-  if(tick==40 || tick==96)dumpSheetTree();
+   NBLOG(@"native-metal: sheet timer hide-only tick %llu mode %d hidden %u overlay %u",
+         (unsigned long long)tick,mode,hidden,overlay);
+  if(tick==40 || tick==96) {
+   dumpSheetTree();
+   dumpSheetViews();
+  }
   return;
  }
  const bool hidePhase=tick<48;
@@ -3116,7 +3347,9 @@ static void sheetTimerTick(void) {
 }
 static void startSheetFixTimer(id drawable) {
  const char *value=getenv("SWEETMTL_SHEETFIX");
- if(!value || (value[0]!='7' && value[0]!='8'))return;
+ if(!value || !*value)return;
+ const int mode=atoi(value);
+ if(mode!=7 && mode!=8 && mode!=9 && mode!=10 && mode!=11 && mode!=12)return;
  id layer=[drawable valueForKey:@"layer"];
  if(!layer)return;
  gSheetTimerMapLayer=layer;   // the first present can be a launch snapshot; follow later presents
@@ -3135,7 +3368,8 @@ static void fixSheetCover(id drawable) {
  const char *value=getenv("SWEETMTL_SHEETFIX");
  if(!value || !*value || *value=='0')return;
  startSheetFixTimer(drawable);
- if(value[0]=='7' || value[0]=='8')return;   // the timer owns these modes
+ const int mode=atoi(value);
+ if(mode==7 || mode==8 || mode==9 || mode==10 || mode==11 || mode==12)return;   // the timer owns these modes
  static std::atomic<uint64_t> logs;
  id layer=[drawable valueForKey:@"layer"];
  for(unsigned depth=0;depth<8 && layer;depth++) {

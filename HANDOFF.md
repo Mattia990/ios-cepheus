@@ -5,6 +5,51 @@ Last updated **2026-11-29** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: the cover is the map container's third full-screen leaf (2026-11-29)
+
+- **`ea4e0429` (frame-only `=8`) installed and ran.** Artifact hashes: `SweetMetal2`
+  `ea4e0429...` (21,671,424 bytes), dylib `f86f6fff...` (17,294,896), `CodeResources`
+  `4617f489...` (2,042); pulled back and matched. Old `4d3b4463` bundle saved as
+  `SweetMetal2.before-4d3b4463` / `libvulkan_freedreno.before-86435919.dylib` /
+  `CodeResources.before-e978b96d`. `backboardd` 2965, `SpringBoard` 2967, Maps 3008; display
+  surfaces 113/114/121/124.
+- **The timer hid the leaves but the map stayed black.** Ticks: `hide-only tick 0 ... hidden 1`
+  (the `375x734` leaf), then `tick 40 ... hidden 3` (the `321x734` leaf and both `375x443`
+  leaves). The tree at 10 s/24 s shows all three `hidden 1`, the card `{{0,487},{375,325}}`
+  `hidden 0`, and the MetalLayer `contents CAImageQueue(95)`.
+- **The display dump is not a 132-px map strip: the top 132 px is the status bar.** Converted
+  `display-113/114-clear.raw` to PNG: rows 0-131 are the blue status bar (time/signal/battery),
+  rows 132-1460 are pure black, rows 1461+ are the Favorites card. The map controls (2D/3D,
+  location) are visible inside the black area. The "map rows 0-131" in earlier analyses were
+  the status bar, not map.
+- **The huge 1125x2436 layers are transparent shadows, not the cover.** The 24 s tree shows
+  both huge layers and the two `375x443` leaves carry the monochrome color `( 0 0 )` (gray 0,
+  alpha 0). Hiding them cannot change the display. The black region is exactly y=44..487
+  (rows 132-1460), and the card starts at y=487.
+- **The real cover is the third sublayer of the map content container.** The map content
+  container (`CALayer {{0,0},{375,812}}`, `masks 1`, `subs 3`) has, back-to-front: the map
+  hosting layer (`_MKMapLayerHostingLayer` → `VKMapView` → `MetalLayer`), the huge tile layer
+  (`178068x178068`), and a third full-screen `CALayer {{0,0},{375,812}}` with `subs 0`,
+  `bg none`, `contents none`, `opaque 1`. The third leaf draws over the map. It is not at
+  y=44 and not huge, so `=8`/`=9` never touched it. The map controls (a sibling of the map
+  content container) and the card (a separate branch at y=487) are above it and survive.
+- **New modes.** `=10` makes the sheet's presentation container and its private `dimmingView`
+  transparent and logs `sheet pc ... container ... dimming ... presented ...`; `=12` hides the
+  map container's third full-screen leaf (and the y=44 leaves) and logs `sheet timer hid map
+  overlay ...`; `=11` does both. `=8`/`=9` remain as controls. `SWEETMTL_VIEWS=8` dumps the
+  UIView tree, the VC chain and detents, and the map view's insets at 10 s and 24 s.
+- **Next test.** `sheetfix10.env` (`SHEETFIX=10`, `TREE=12`, `VIEWS=8`). Install, restart
+  `backboardd`, launch Maps, freeze display 0/1 at ~50 s and ~90 s. Success = both buffers
+  show the map in rows 132-1460 and the card at 1461+. The log's `sheet pc ... container ...
+  dimming ... presented ...` line names the presentation container; the view dump names the
+  cover view. If the area is still black, switch `/var/local/mtl2-env` to `sheetfix11.env`
+  (both fixes) and rerun; then `sheetfix12.env` (overlay leaf only). The env switch needs only
+  a `backboardd` restart, no rebuild.
+- **Phone state after this run.** Maps 3008 killed, `/var/local/mtl2.log` truncated, all
+  `/var/local/display-*.raw` and the old maps/oslog dumps truncated; 777 MiB free.
+  `/var/local/mtl2-env` is `sheetfix8.env`; the next install replaces it with
+  `sheetfix10.env`.
+
 ### Maps: hiding the black sheet leaves reveals the full map; keep them hidden (2026-11-29)
 
 - **`e5293c16` (timer build) installed and `SHEETFIX=7` ran.** Artifact hashes: `SweetMetal2`
@@ -48,22 +93,21 @@ Last updated **2026-11-29** (newest work first under "Start here"). Read this fi
   container color), so there was no color to match. The tree at 24 s confirms it: container
   `bg none`, the two `375x443` leaves still carry the black `CGColor`. The frame is the
   discriminator, not the color.
-- **Next build (frame-only `=8`).** Every 250 ms the timer walks the window tree from the
-  root and sets `hidden=YES` on every leaf at `y` 40-100, width >= 300, height >= 200,
-  regardless of color. That is the `321x734` container plus both `375x443` leaves; the `y=487`
-  card is excluded and the `355x423` sheet-content layer is not a leaf (`subs 1`). It never
-  unhides. `gSheetTimerMapLayer` is now refreshed on every present (the first present can be a
-  launch snapshot), so the walk follows the map layer. Logs `sheet timer hid leaf ...` (first
-  16) and `sheet timer hide-only tick ... hidden N` at ticks 0/40/96. `SWEETMTL_TREE=12`
-  still dumps the tree at 10 s and 24 s. The old present-driven clear is skipped for `=7`/`=8`.
+- **`=8` (frame-only) ran; superseded by `=9` above.** Every 250 ms the timer walked the
+  window tree from the root and set `hidden=YES` on every leaf at `y` 40-100, width >= 300,
+  height >= 200, regardless of color. That was the `321x734` container plus both `375x443`
+  leaves; the `y=487` card was excluded and the `355x423` sheet-content layer is not a leaf
+  (`subs 1`). It never unhid. `gSheetTimerMapLayer` is refreshed on every present, so the walk
+  follows the map layer. Logs `sheet timer hid leaf ...` (first 16) and `sheet timer hide-only
+  tick ... hidden N` at ticks 0/40/96. `SWEETMTL_TREE=12` still dumps the tree at 10 s and
+  24 s. The old present-driven clear is skipped for `=7`/`=8`/`=9`.
 - **Test `sheetfix8.env`.** Install, restart `backboardd`, pre-create the display dumps 0666,
   launch Maps, freeze display 0/1 at ~50 s and ~90 s (both after the hide; the gate is 40 s).
   Both scanout buffers should show the map, with the card at `y=487` intact. Pull the log and
   check `hidden 3` and the tree; the `375x443` leaves should be `hidden 1` at 24 s.
-- **Phone state after this run.** Maps 2435 killed, `/var/local/mtl2.log` truncated, the six
-  hide/clear display raws truncated (and the 105 placeholder created); 750 MiB free.
-  `/var/local/mtl2-env` is `sheetfix8.env` (`SHEETFIX=8`, `TREE=12`), already installed; the
-  next install only swaps the bundle and restarts `backboardd`.
+- **Phone state after the `=8` run.** Maps 2435 killed, `/var/local/mtl2.log` truncated, the
+  six hide/clear display raws truncated (and the 105 placeholder created); 750 MiB free.
+  `/var/local/mtl2-env` was `sheetfix8.env` (`SHEETFIX=8`, `TREE=12`).
 
 ### Maps: the cover lands after the last present; the fix must run on a timer (2026-11-29)
 
