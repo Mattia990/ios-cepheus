@@ -1,9 +1,41 @@
 # Handoff: iOS on Xiaomi Mi 9 (cepheus)
 
-Last updated **2026-11-28** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
+Last updated **2026-11-29** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
 (hardware facts, test loop, bootloader rules).
 
 ## Start here (next session)
+
+### Maps: the cover lands after the last present; the fix must run on a timer (2026-11-29)
+
+- **`dd6fcdb` installed and `SHEETFIX=2` ran.** Artifact hashes: `SweetMetal2`
+  `27819503...` (21,654,416 bytes), dylib `6162ca6d...` (17,294,896 bytes), `CodeResources`
+  `5cb8a00f...` (2,042 bytes); all three pulled back and matched. `backboardd` 495,
+  `SpringBoard` 497, Maps 562; display surfaces 30/31/38/41.
+- **The present-driven hide did not fix the strip.** The log has one
+  `sheet cover hidden depth 5 index 1 CALayer frame {{0, 44}, {375, 734}}` at the first
+  present, and the sibling dump then shows `hidden 1`. Display 30/31 still have the map only
+  in rows 0-119 (`68.0 30.0 17.8`) and black below; the sheet and controls are normal.
+- **The map appears, then the cover arrives later.** The display probes show the launch
+  alert first (`52.3 51.6 51.5`, upper `227`), then the map (`display 1` upper `68,30,17`),
+  then black (`upper 0,0,0`) a few seconds later. The app presents 0-7 and then stops
+  (`present 7` is the last; only `nextDrawable` lines follow). The sheet presentation's
+  commit lands after the last Metal present, so a fix that runs only from the present hook
+  never sees the final container. This also explains why hiding at present 0 looked like a
+  no-op: the layer that covers the map is committed after the fix's last chance to run.
+- **The map does reach the window server.** The compositor imports a full-size app drawable
+  with a map mean (`compositor import 2 id 45 ... mean 50.3 25.6 13.1`); the visible strip is
+  the top of that frame, not a separate 44-pt render. The map-likeness filter (`mean[0] > 80`)
+  misses this dim map, which is why the `maps draw` lines are the bright launch snapshot.
+- **Next build `SHEETFIX=7` + timer.** `startSheetFixTimer` captures the map layer at the
+  first present and runs `sheetTimerTick` every 250 ms for 150 s. Ticks 0-47 (12 s) hide the
+  matched `375x734` sibling (diagnostic: the map should fill the screen); tick 48+ unhides it
+  and clears the background/contents/opaque of every full-container-size (`>=300x600`)
+  descendant (the dimming/backdrop view), keeping the sheet card. `SWEETMTL_TREE=8` dumps the
+  layer tree from the window root at 10 s and 24 s. Test env `sheettimer.env`; freeze display
+  0/1 at ~10 s (hide phase) and again at ~25 s (clear phase).
+- **Phone cleanup after the run.** Maps killed (562), `/var/local/mtl2.log` truncated, the
+  frozen display raws truncated; 876 MiB free. `/var/local/mtl2-env` was `sheetfix2.env`;
+  the next install replaces it with `sheettimer.env`.
 
 ### Maps: the cover is the sheet container above the map, not the map clip (2026-11-28)
 

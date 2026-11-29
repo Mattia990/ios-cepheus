@@ -2964,9 +2964,136 @@ static void clearMapBackdrop(id drawable) {
 // backing store comes out opaque black from y=44 down, which covers the live map below the
 // status bar. SWEETMTL_SHEETFIX=1 clears the sibling's background/contents/opaque, 2 hides it;
 // the log names the sibling so a cover can be told from a clipped map.
+//
+// The cover is committed by the sheet's presentation, which lands after the map's last Metal
+// present (the sheet occludes the map and VectorKit stops presenting), so a fix driven only by
+// presents runs too early. SWEETMTL_SHEETFIX=7 keeps a 250 ms timer on the captured map layer:
+// the first 12 s hide the matched sibling (does the map fill the screen?), then it restores the
+// sibling and clears only its full-container-size sublayers (the dimming/backdrop view), which
+// keeps the sheet card while removing the black cover. SWEETMTL_TREE=<depth> dumps the layer
+// tree from the timer at 10 s and 24 s.
+static id gSheetTimerMapLayer;
+static dispatch_source_t gSheetTimerSource;
+static std::atomic<bool> gSheetTimerStarted;
+static std::atomic<uint64_t> gSheetTimerTicks;
+static std::atomic<uint64_t> gSheetTimerLogs;
+
+static bool sheetCoverFrame(CGRect frame) {
+ return frame.origin.y>=40 && frame.origin.y<100 && frame.size.height>=600 && frame.size.width>=300;
+}
+static void dumpSheetLayerTree(id layer,unsigned depth,unsigned maxDepth,unsigned *budget) {
+ if(!layer || depth>maxDepth || *budget==0)return;
+ --*budget;
+ NSArray *sublayers=[layer valueForKey:@"sublayers"];
+ const NSUInteger count=[sublayers isKindOfClass:[NSArray class]]?sublayers.count:0;
+ NBLOG(@"native-metal: tree %u %@ frame %@ bounds %@ pos %@ hidden %@ opacity %@ opaque %@ masks %@ bg %@ contents %@ subs %lu",
+       depth,NSStringFromClass([layer class]),layerValue(layer,@"frame"),layerValue(layer,@"bounds"),
+       layerValue(layer,@"position"),layerValue(layer,@"hidden"),layerValue(layer,@"opacity"),
+       layerValue(layer,@"opaque"),layerValue(layer,@"masksToBounds"),layerColor(layer),
+       layerContents(layer),(unsigned long)count);
+ if(!count)return;
+ for(NSUInteger i=0;i<count && *budget>0;i++)dumpSheetLayerTree(sublayers[i],depth+1,maxDepth,budget);
+}
+static void dumpSheetTree(void) {
+ const char *env=getenv("SWEETMTL_TREE");
+ if(!env || !*env || *env=='0')return;
+ unsigned maxDepth=(unsigned)atoi(env);
+ if(maxDepth<1 || maxDepth>12)maxDepth=8;
+ id root=gSheetTimerMapLayer;
+ for(unsigned depth=0;depth<12 && root;depth++) {
+  id superlayer=[root valueForKey:@"superlayer"];
+  if(!superlayer)break;
+  root=superlayer;
+ }
+ unsigned budget=800;
+ NBLOG(@"native-metal: sheet tree dump depth %u root %@",maxDepth,root?NSStringFromClass([root class]):@"nil");
+ dumpSheetLayerTree(root,0,maxDepth,&budget);
+}
+static void clearSheetCoverDescendants(id layer,unsigned depth,unsigned *cleared) {
+ if(!layer || depth>4)return;
+ NSArray *sublayers=[layer valueForKey:@"sublayers"];
+ if(![sublayers isKindOfClass:[NSArray class]])return;
+ Class colorClass=NSClassFromString(@"UIColor");
+ id clearColor=colorClass?((id(*)(id,SEL))objc_msgSend)(colorClass,NSSelectorFromString(@"clearColor")):nil;
+ id clearCGColor=clearColor?((id(*)(id,SEL))objc_msgSend)(clearColor,NSSelectorFromString(@"CGColor")):nil;
+ for(id sublayer in sublayers) {
+  NSValue *frameValue=[sublayer valueForKey:@"frame"];
+  CGRect frame={{0,0},{0,0}};
+  if([frameValue isKindOfClass:[NSValue class]])[frameValue getValue:&frame];
+  if(frame.size.width>=300 && frame.size.height>=600) {
+   if(clearCGColor)((void(*)(id,SEL,id))objc_msgSend)(sublayer,NSSelectorFromString(@"setBackgroundColor:"),clearCGColor);
+   ((void(*)(id,SEL,id))objc_msgSend)(sublayer,NSSelectorFromString(@"setContents:"),nil);
+   ((void(*)(id,SEL,BOOL))objc_msgSend)(sublayer,NSSelectorFromString(@"setOpaque:"),NO);
+   ++*cleared;
+   if(gSheetTimerLogs.fetch_add(1)<12)
+    NBLOG(@"native-metal: sheet timer cleared depth %u %@ frame %@ bg %@ contents %@",
+          depth,NSStringFromClass([sublayer class]),layerValue(sublayer,@"frame"),layerColor(sublayer),layerContents(sublayer));
+  }
+  clearSheetCoverDescendants(sublayer,depth+1,cleared);
+ }
+}
+static void sheetTimerTick(void) {
+ const char *value=getenv("SWEETMTL_SHEETFIX");
+ if(!value || value[0]!='7')return;
+ id mapLayer=gSheetTimerMapLayer;
+ if(!mapLayer)return;
+ const uint64_t tick=gSheetTimerTicks.fetch_add(1);
+ const bool hidePhase=tick<48;
+ id layer=mapLayer;
+ for(unsigned depth=0;depth<8 && layer;depth++) {
+  id superlayer=[layer valueForKey:@"superlayer"];
+  if(!superlayer)break;
+  NSArray *siblings=[superlayer valueForKey:@"sublayers"];
+  if([siblings isKindOfClass:[NSArray class]]) {
+   for(NSUInteger i=0;i<siblings.count;i++) {
+    id sibling=siblings[i];
+    if(sibling==layer)continue;
+    NSValue *frameValue=[sibling valueForKey:@"frame"];
+    if(![frameValue isKindOfClass:[NSValue class]])continue;
+    CGRect frame={{0,0},{0,0}};[frameValue getValue:&frame];
+    if(!sheetCoverFrame(frame))continue;
+    if(hidePhase) {
+     ((void(*)(id,SEL,BOOL))objc_msgSend)(sibling,NSSelectorFromString(@"setHidden:"),YES);
+     if(tick==0 && gSheetTimerLogs.fetch_add(1)<12)
+      NBLOG(@"native-metal: sheet timer hide depth %u index %lu %@ frame %@",
+            depth,(unsigned long)i,NSStringFromClass([sibling class]),layerValue(sibling,@"frame"));
+    } else {
+     ((void(*)(id,SEL,BOOL))objc_msgSend)(sibling,NSSelectorFromString(@"setHidden:"),NO);
+     unsigned cleared=0;
+     clearSheetCoverDescendants(sibling,0,&cleared);
+     if(tick==48 && gSheetTimerLogs.fetch_add(1)<12)
+      NBLOG(@"native-metal: sheet timer clear depth %u index %lu %@ frame %@ cleared %u",
+            depth,(unsigned long)i,NSStringFromClass([sibling class]),layerValue(sibling,@"frame"),cleared);
+    }
+   }
+  }
+  layer=superlayer;
+ }
+ Class transaction=NSClassFromString(@"CATransaction");
+ if(transaction)((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"flush"));
+ if(tick==40 || tick==96)dumpSheetTree();
+}
+static void startSheetFixTimer(id drawable) {
+ const char *value=getenv("SWEETMTL_SHEETFIX");
+ if(!value || value[0]!='7')return;
+ if(gSheetTimerStarted.exchange(true))return;
+ id layer=[drawable valueForKey:@"layer"];
+ if(!layer)return;
+ gSheetTimerMapLayer=layer;
+ dispatch_queue_t queue=dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0);
+ gSheetTimerSource=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,queue);
+ if(!gSheetTimerSource)return;
+ dispatch_source_set_timer(gSheetTimerSource,dispatch_time(DISPATCH_TIME_NOW,0),250ull*NSEC_PER_MSEC,50ull*NSEC_PER_MSEC);
+ dispatch_source_set_event_handler(gSheetTimerSource,^{
+  if(gSheetTimerTicks.load()>600){dispatch_source_cancel(gSheetTimerSource);return;}
+  sheetTimerTick();
+ });
+ dispatch_resume(gSheetTimerSource);
+}
 static void fixSheetCover(id drawable) {
  const char *value=getenv("SWEETMTL_SHEETFIX");
  if(!value || !*value || *value=='0')return;
+ startSheetFixTimer(drawable);
  static std::atomic<uint64_t> logs;
  id layer=[drawable valueForKey:@"layer"];
  for(unsigned depth=0;depth<8 && layer;depth++) {
