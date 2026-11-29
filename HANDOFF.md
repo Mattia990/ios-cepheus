@@ -36,21 +36,34 @@ Last updated **2026-11-29** (newest work first under "Start here"). Read this fi
   - depth 8 `CALayer` `{{10, 54}, {355, 423}}` `subs 1` (sheet content, not a leaf).
   The shared color is `<CGColor 0x28300a940>` (monochrome, components `( 0 0 )`). The card
   is a separate branch at `y=487`, so hiding the `y=44` leaves does not touch it.
-- **Next build `SHEETFIX=8` (hide-only).** At tick 0 the timer captures the shared
-  `backgroundColor` from the `321x734` sibling, then every 250 ms walks the window tree from
-  the root and sets `hidden=YES` on every leaf whose `backgroundColor` is that exact color and
-  whose frame is `y` 40-100, width >= 300, height >= 200. It never unhides. This catches the
-  `321x734` container and both `375x443` backdrops, and leaves the `y=487` card alone. Logs
-  `sheet timer hid leaf ...` (first 16) and `sheet timer hide-only tick ... hidden N` at ticks
-  0/40/96. `SWEETMTL_TREE=12` still dumps the tree at 10 s and 24 s. The old present-driven
-  clear is skipped for `=7`/`=8`.
+- **`4d3b4463` (color-filtered `=8`) installed and ran; it captured nothing.** Artifact
+  hashes: `SweetMetal2` `4d3b4463...` (21,671,424 bytes), dylib `86435919...` (17,294,896),
+  `CodeResources` `e978b96d...` (2,042); pulled back and matched. Old `e5293c16` bundle saved
+  as `SweetMetal2.before-e5293c16` / `libvulkan_freedreno.before-8c2fffa3.dylib` /
+  `CodeResources.before-737b41bf`. `backboardd` 2390, `SpringBoard` 2392, Maps 2435; display
+  surfaces 94/95/102/105. The timer logged `sheet timer hide-only tick 0 color nil hidden 0`
+  and `tick 40/96` the same; the display stayed the strip
+  (`grid 1210101b 00000000 ...`). With the old present-driven clear skipped for `=8`, the
+  `321x734` container's own `backgroundColor` is `none` (the black is the backdrop, not the
+  container color), so there was no color to match. The tree at 24 s confirms it: container
+  `bg none`, the two `375x443` leaves still carry the black `CGColor`. The frame is the
+  discriminator, not the color.
+- **Next build (frame-only `=8`).** Every 250 ms the timer walks the window tree from the
+  root and sets `hidden=YES` on every leaf at `y` 40-100, width >= 300, height >= 200,
+  regardless of color. That is the `321x734` container plus both `375x443` leaves; the `y=487`
+  card is excluded and the `355x423` sheet-content layer is not a leaf (`subs 1`). It never
+  unhides. `gSheetTimerMapLayer` is now refreshed on every present (the first present can be a
+  launch snapshot), so the walk follows the map layer. Logs `sheet timer hid leaf ...` (first
+  16) and `sheet timer hide-only tick ... hidden N` at ticks 0/40/96. `SWEETMTL_TREE=12`
+  still dumps the tree at 10 s and 24 s. The old present-driven clear is skipped for `=7`/`=8`.
 - **Test `sheetfix8.env`.** Install, restart `backboardd`, pre-create the display dumps 0666,
   launch Maps, freeze display 0/1 at ~50 s and ~90 s (both after the hide; the gate is 40 s).
   Both scanout buffers should show the map, with the card at `y=487` intact. Pull the log and
   check `hidden 3` and the tree; the `375x443` leaves should be `hidden 1` at 24 s.
-- **Phone state after this run.** Maps 1746 killed, `/var/local/mtl2.log` truncated, the six
-  hide/clear display raws truncated; 781 MiB free. `/var/local/mtl2-env` is `tree12.env`
-  (`SHEETFIX=7`, `TREE=12`); the next install replaces it with `sheetfix8.env`.
+- **Phone state after this run.** Maps 2435 killed, `/var/local/mtl2.log` truncated, the six
+  hide/clear display raws truncated (and the 105 placeholder created); 750 MiB free.
+  `/var/local/mtl2-env` is `sheetfix8.env` (`SHEETFIX=8`, `TREE=12`), already installed; the
+  next install only swaps the bundle and restarts `backboardd`.
 
 ### Maps: the cover lands after the last present; the fix must run on a timer (2026-11-29)
 

@@ -2973,12 +2973,12 @@ static void clearMapBackdrop(id drawable) {
 // keeps the sheet card while removing the black cover. SWEETMTL_TREE=<depth> dumps the layer
 // tree from the timer at 10 s and 24 s.
 //
-// =8 is the hide-only fix the tree dump pointed at: the cover is a set of black leaf layers at
-// y=44 (a 321x734 container and two 375x443 backdrops) that share one CGColor. Hiding only the
-// 321x734 container already showed the map for 12 s; =8 hides every leaf with that same color
-// and that frame from tick 0 and never unhides it, so the card (y=487, bg none) stays.
-static id gSheetTimerMapLayer;
-static __unsafe_unretained id gSheetBackdropColor;
+// =8 is the hide-only fix the tree dump pointed at: the cover is a set of leaf layers at y=44
+// (a 321x734 container and two 375x443 backdrops). The container's own backgroundColor is
+// none (the black is the backdrop), so the frame is the discriminator, not the color. Hiding
+// only the 321x734 container already showed the map for 12 s; =8 hides every leaf at that
+// frame from tick 0 and never unhides it, so the card (y=487) stays.
+static __unsafe_unretained id gSheetTimerMapLayer;   // owned by the app's layer tree
 static dispatch_source_t gSheetTimerSource;
 static std::atomic<bool> gSheetTimerStarted;
 static std::atomic<uint64_t> gSheetTimerTicks;
@@ -3038,7 +3038,7 @@ static void clearSheetCoverDescendants(id layer,unsigned depth,unsigned *cleared
   clearSheetCoverDescendants(sublayer,depth+1,cleared);
  }
 }
-static void hideSheetBlackLeaves(id layer,unsigned depth,unsigned *hidden) {
+static void hideSheetBackdropLeaves(id layer,unsigned depth,unsigned *hidden) {
  if(!layer || depth>12)return;
  NSArray *sublayers=[layer valueForKey:@"sublayers"];
  const NSUInteger count=[sublayers isKindOfClass:[NSArray class]]?sublayers.count:0;
@@ -3046,9 +3046,7 @@ static void hideSheetBlackLeaves(id layer,unsigned depth,unsigned *hidden) {
   NSValue *frameValue=[layer valueForKey:@"frame"];
   CGRect frame={{0,0},{0,0}};
   if([frameValue isKindOfClass:[NSValue class]])[frameValue getValue:&frame];
-  id color=[layer respondsToSelector:NSSelectorFromString(@"backgroundColor")]?[layer valueForKey:@"backgroundColor"]:nil;
-  if(gSheetBackdropColor && color==gSheetBackdropColor &&
-     frame.origin.y>=40 && frame.origin.y<100 && frame.size.width>=300 && frame.size.height>=200) {
+  if(frame.origin.y>=40 && frame.origin.y<100 && frame.size.width>=300 && frame.size.height>=200) {
    ((void(*)(id,SEL,BOOL))objc_msgSend)(layer,NSSelectorFromString(@"setHidden:"),YES);
    ++*hidden;
    if(gSheetTimerLogs.fetch_add(1)<16)
@@ -3057,7 +3055,7 @@ static void hideSheetBlackLeaves(id layer,unsigned depth,unsigned *hidden) {
   }
   return;
  }
- for(NSUInteger i=0;i<count;i++)hideSheetBlackLeaves(sublayers[i],depth+1,hidden);
+ for(NSUInteger i=0;i<count;i++)hideSheetBackdropLeaves(sublayers[i],depth+1,hidden);
 }
 static void sheetTimerTick(void) {
  const char *value=getenv("SWEETMTL_SHEETFIX");
@@ -3066,28 +3064,6 @@ static void sheetTimerTick(void) {
  if(!mapLayer)return;
  const uint64_t tick=gSheetTimerTicks.fetch_add(1);
  if(value[0]=='8') {
-  if(!gSheetBackdropColor) {
-   id layer=mapLayer;
-   for(unsigned depth=0;depth<8 && layer;depth++) {
-    id superlayer=[layer valueForKey:@"superlayer"];
-    if(!superlayer)break;
-    NSArray *siblings=[superlayer valueForKey:@"sublayers"];
-    if([siblings isKindOfClass:[NSArray class]]) {
-     for(NSUInteger i=0;i<siblings.count;i++) {
-      id sibling=siblings[i];
-      if(sibling==layer)continue;
-      NSValue *frameValue=[sibling valueForKey:@"frame"];
-      if(![frameValue isKindOfClass:[NSValue class]])continue;
-      CGRect frame={{0,0},{0,0}};[frameValue getValue:&frame];
-      if(!sheetCoverFrame(frame))continue;
-      id color=[sibling respondsToSelector:NSSelectorFromString(@"backgroundColor")]?[sibling valueForKey:@"backgroundColor"]:nil;
-      if(color) { gSheetBackdropColor=color; break; }
-     }
-    }
-    if(gSheetBackdropColor)break;
-    layer=superlayer;
-   }
-  }
   id root=mapLayer;
   for(unsigned depth=0;depth<16 && root;depth++) {
    id superlayer=[root valueForKey:@"superlayer"];
@@ -3095,12 +3071,11 @@ static void sheetTimerTick(void) {
    root=superlayer;
   }
   unsigned hidden=0;
-  hideSheetBlackLeaves(root,0,&hidden);
+  hideSheetBackdropLeaves(root,0,&hidden);
   Class transaction=NSClassFromString(@"CATransaction");
   if(transaction)((void(*)(id,SEL))objc_msgSend)(transaction,NSSelectorFromString(@"flush"));
   if(tick==0 || tick==40 || tick==96)
-   NBLOG(@"native-metal: sheet timer hide-only tick %llu color %@ hidden %u",
-         (unsigned long long)tick,gSheetBackdropColor?gSheetBackdropColor:@"nil",hidden);
+   NBLOG(@"native-metal: sheet timer hide-only tick %llu hidden %u",(unsigned long long)tick,hidden);
   if(tick==40 || tick==96)dumpSheetTree();
   return;
  }
@@ -3142,10 +3117,10 @@ static void sheetTimerTick(void) {
 static void startSheetFixTimer(id drawable) {
  const char *value=getenv("SWEETMTL_SHEETFIX");
  if(!value || (value[0]!='7' && value[0]!='8'))return;
- if(gSheetTimerStarted.exchange(true))return;
  id layer=[drawable valueForKey:@"layer"];
  if(!layer)return;
- gSheetTimerMapLayer=layer;
+ gSheetTimerMapLayer=layer;   // the first present can be a launch snapshot; follow later presents
+ if(gSheetTimerStarted.exchange(true))return;
  dispatch_queue_t queue=dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT,0);
  gSheetTimerSource=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,queue);
  if(!gSheetTimerSource)return;
