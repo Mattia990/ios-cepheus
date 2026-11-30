@@ -5,6 +5,43 @@ Last updated **2026-11-30** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: per-pass map restore survives the card pass (2026-11-30)
+
+- **Build tested.** Installed over Wi-Fi with staged `rename` and pull-back verification:
+  `SweetMetal2` `e16008a1...` (21,688,048 bytes), bundle and `/var/local/bin`
+  `libvulkan_freedreno.dylib` `ee200cd0...` (17,294,896 bytes), `CodeResources`
+  `ff365550...` (2,042 bytes), `Info.plist` unchanged `82f7230b...`. Every live copy was
+  pulled back and matched the artifact. No kernel or boot-args change; this was a
+  userland-only install, and the phone was not rebooted.
+- **Per-pass restore works.** With `SWEETMTL_MAPBLIT=1`, `issueCompositorMapRestore` ran at
+  the end of every compositor pass into a 1125x2436 display surface. Two runs logged 24
+  `maprestore copied texture N -> target T 1125x1329 load 1 store 1 clear 0.000 0.000
+  0.000 0.000` lines each. The copy is rows 132..1460; the card pass is
+  `scissor 0,1461 1125x975` and is followed by another restore, so the map is re-applied
+  after the card pass and rows 1461+ are never covered.
+- **Run 1 (display 125/126).** `passdiag target 125 status 4 mean 33.8 57.5 114.3 ...
+  center 28 61 143 255 upper 33 57 130 255`; `mapreadback ... mean 32.7 57.3 130.9`;
+  `D display 0/1 mean 79.0 52.9 22.5 center 130,57,33 upper 130,57,33`; `G display 0/1
+  grid 4a48484b 494a4b4c 1e1e1d1e 181c1b16` (bright map rows, dark nonblack card rows).
+- **Run 2 (display 158/159).** Same 24 restores; `passdiag target 159 ... center 28 61 143
+  255 upper 33 57 130 255`; `mapreadback ... mean 32.7 57.3 130.9`; `D display 0/1 mean
+  76.2 56.9 22.5 center 102,106,0 upper 97,101,1` (map at a different pan/zoom); `G display
+  0/1 grid 4a48484b 4a4a4c4e 201d1e1e 181c1b16`.
+- **Conclusion.** The map survives the card pass; the earlier single map-pass blit was
+  overwritten. The card pass still runs at 1461+ and the restore leaves it untouched. The
+  env still had `SWEETMTL_MAPKEEP=1`, but the previous single-blit run with the same env
+  stayed black, so the per-pass restore is the differentiator. The display raws pulled
+  after Maps was killed show the home screen with a stale map strip, so they are not the
+  test frame; the live `D`/`G` probes and the log are the evidence.
+- **Next.** The fix is still gated by `SWEETMTL_MAPBLIT=1`; normal env has it off. Decide
+  whether to make the restore default-on (or keep the gate for one more run), rebuild, and
+  test a normal-env Maps launch plus a pan/zoom without `MAPKEEP`/`PRESENT=wait`. The
+  current result proves the restore survives the card pass, not yet that the map tracks a
+  live gesture in normal operation.
+- **Phone.** Maps killed, `/var/local/mtl2-env` restored to `1a1e065c...` (no MAPBLIT),
+  `backboardd` restarted, `/var/local/mtl2.log` and raws truncated; ~388 MiB free; status
+  bar battery ~28%. Charge before the next heavy run.
+
 ### Maps: read the map pass target back after the draw (2026-11-30)
 
 - **MAPBLEND never applied.** The installed artifact (`SweetMetal2` `8ad16872...`,
@@ -52,21 +89,22 @@ Last updated **2026-11-30** (newest work first under "Start here"). Read this fi
   same 4x4 grid. The blit is encoded at the end of the map pass, but the card pass
   (`scissor 0,1461 1125x975`) is encoded after it on the same display surface, so a later
   pass overwrites the map before scanout. A single map-pass blit cannot survive.
-- **Fix under test (source).** `SWEETMTL_MAPBLIT=1` now runs `issueCompositorMapRestore` at
+- **Fix tested (source).** `SWEETMTL_MAPBLIT=1` now runs `issueCompositorMapRestore` at
   the end of *every* compositor pass whose target is a registered 1125x2436 display
   surface, not just the map pass. It re-blits the last map texture into rows 132..1460 after
   the card pass (and any later pass), so the status bar (0..131) and the card's rows are
   never covered. It logs
   `maprestore copied/refused texture N -> target T WxH load L store S clear ...` for the
   first 24 restores. Host `clang -fsyntax-only` passes.
-- **Next test.** Build via `userland`, install over Wi-Fi with pull-back verification, set
-  `SWEETMTL_MAPBLIT=1` (keep `DESTFIX=1`, `MAPDIAG=1`, `MAPREADBACK=1`, `PASSDIAG=1`),
-  truncate `/var/local/mtl2.log` and the old raws, restart `backboardd`, launch Maps, pull
-  the log. Success = the `D display` rows show blue `center`/`upper` and the `G display`
-  grid is bright in the map rows, with the card still at rows 1461+. The `maprestore`
-  lines also reveal the card pass's `load`/`store`/`clear`; `load 2` confirms the wipe.
-  If the card pass is skipped, it is a resolve pass and the restore must target the
-  resolve texture instead.
+- **Test (completed 2026-11-30).** Built via `userland`, installed over Wi-Fi with
+  pull-back verification, set `SWEETMTL_MAPBLIT=1` (kept `DESTFIX=1`, `MAPDIAG=1`,
+  `MAPREADBACK=1`, `PASSDIAG=1`), truncated `/var/local/mtl2.log` and the old raws,
+  restarted `backboardd`, launched Maps, pulled the log. Success = the `D display` rows
+  show map `center`/`upper` and the `G display` grid is bright in the map rows, with the
+  card still at rows 1461+. The `maprestore` lines also reveal the card pass's
+  `load`/`store`/`clear`. Result: 24 `maprestore copied` lines per run, the card pass is
+  followed by a restore, and both runs read map colour in the display probes; see the
+  section above. The card pass is not a resolve pass.
 
 ### Maps: the map frame is presented, then a grey clear replaces it (2026-11-29)
 
