@@ -1,65 +1,53 @@
 # Handoff: iOS on Xiaomi Mi 9 (cepheus)
 
-Last updated **2026-11-29** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
+Last updated **2026-11-30** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
 (hardware facts, test loop, bootloader rules).
 
 ## Start here (next session)
 
-### Maps: the map draw is black even with an opaque destination (2026-11-29)
+### Maps: read the map pass target back after the draw (2026-11-30)
 
-- **MAPKEEP did not fix the black.** The installed artifact was the MAPKEEP build
-  (`SweetMetal2` `3927a09d...`, `libvulkan_freedreno.dylib` `ae8e08c1...`). With
-  `SWEETMTL_PRESENT=wait`, `SWEETMTL_MAPKEEP=1` and `SWEETMTL_DESTFIX=1`, the app's present
-  order was all map-like (`mapkeep map surface 50/49/52 mean 124.2 63.5 32.4`; no
-  `mapkeep skip grey`), `backboardd` logged
-  `compositor maps draw indexed 6 slot 3 texture 50 pass target 36 off 1376` and the same
-  for texture 49/target 35, and the live display pair 35/36 read
-  `D display ... mean 52.1 51.5 51.3 center 37,37,36`, then `center 0,0,0`. The compositor
-  imports the map with mean `124.2 63.5 32.4`, so the app texture and the present order are
-  not the fault: the map draw itself writes black.
-- **The map draw's pipeline.** `com.apple.coreanimation.draw.PBGRAXm_TimgA2Xhf_Ixrg`
-  (`fixed_frag_lph_cph`, journal line 65, `t=16459`) carries
-  `fc_attachment_count=2`, `fc_blend_function=36`, `fc_texture_function=1`,
-  `fc_image_function0=1`, `fc_has_image_0A=1`, `fc_image_count=1`, `fc_plane_count0=1`,
-  `fc_texcoord_count0=1`, `fc_dest_index=0`, `fc_dest_count=0` (DESTFIX makes it 1),
-  `fc_framebuffer_fetch=1`, `fc_has_hdr_scale=0`, `fc_has_premultiply=0`,
-  `fc_color_inputs0=0`, `fc_color_opcodes0=000000`, `fc_has_color_params=0`. The journal's
-  `IxrgN3Oc3mtc4Xq` lines 38/221 are a different specialization
-  (`fc_color_inputs0=03`, `fc_color_opcodes0=050106`, `fc_has_color_params=1`), not the map.
-- **The shader samples the map.** `fc_texture_function=1` selects `%6886=%2416`;
-  `fc_image_function0=1` selects `%724=%722` with alpha forced to 1; `%722=%524` is the
-  sampled map colour. `fc_framebuffer_fetch=1` affects only the destination input
-  `%220`/`%309`, not the source sample.
-- **Blend 36 math.** `%7398 = src*(1-dst.a) + dst*(1-src.a)`;
-  `%8035 = src.rgb*dst.a - dst.rgb*src.a`; `%8423 = %8035 + %7398.rgb`;
-  alpha `%7399 = src.a*dst.a`; `%8431` saturates alpha; `%8436` applies
-  `min(rgb, saturate(alpha))` (or `1.25*alpha` for extended range) unless unbounded.
-  With `src.a=1` and dest `(0,0,0,0)`, output alpha is 0 and RGB clamps to black; with dest
-  `(0,0,0,1)`, output is `src - dst` (the map). `%298` is `fc_has_hdr_scale` (field 15),
-  0 for the map, so `%8468=%8457` and no `%9.field3[0]` multiplier is applied.
-- **Decisive test (`COMPOSITOR_ONLYMAP=1` + `MAPKEEP=1`).** The run forced each compositor
-  pass to clear `0,0,0,1` and skipped every draw without a map-like texture. The app still
-  presented map surfaces 96/97/98 (`mapkeep map surface 96/97/98 mean 125.0 62.8 32.7`),
-  `backboardd` issued 77 map draws into targets 83/84, and `D display` read
-  `mean 0.0 0.0 0.0 center 0,0,0 upper 0,0,0` for surfaces 83/84 (and 91/94) on every
-  sample. `mapreadback` still read `33.0 57.0 130.1 alpha 255.0` from the texture bound at
-  the map draw. The map draw therefore writes black even with an opaque destination and no
-  later draw: the framebuffer fetch (or the shader's source sample) is the remaining fault.
-  "A later draw overwrites the map" is ruled out.
-- **Fix prepared: `SWEETMTL_MAPBLEND=1`.** The frontend now captures the map signature
-  (`image_function0=1`, `has_image_0A=1`, `texture_function=1`, `dest_count=0`,
-  `blend_function=36`) and rewrites `fc_blend_function` 36 -> 1 for that specialization.
-  Function 1 is the shader's source case (`%6888` -> `%8431` with `%6886`); function 0 is
-  the shader's "zero" case, so 0 is not a replace. The map is an opaque full-screen quad,
-  so writing the source is what the compositor should have. This bypasses the framebuffer
-  fetch; if it is still black, the shader's texture sample (not the blend) is the fault.
-  Host `clang -fsyntax-only` against the macOS SDK passes.
-- **Next test.** Build/install the MAPBLEND artifact, set `SWEETMTL_MAPBLEND=1` (keep
-  `SWEETMTL_DESTFIX=1`), truncate `/var/local/mtl2.log` and the display/drawable raws,
-  restart `backboardd`, launch Maps. Success = the map fills the screen with the card at
-  y=487; the `mapblend ... fc_blend_function 36 -> 1` line must appear. If it is still
-  black, the source sample is next: compare `mapdiag frag texture`/`frag sampler` and add a
-  readback of the shader output before the blend.
+- **MAPBLEND never applied.** The installed artifact (`SweetMetal2` `8ad16872...`,
+  `libvulkan_freedreno.dylib` `cc3ec0c6...`) compares `fc_blend_function` with
+  `mov w8,#0x24` / `ccmp w22,w8` (36 decimal), but the journal prints the constant as
+  `49:36`, i.e. 0x36 = 54. The `mapblend` line never fired and the map stayed black. The
+  source now compares 54, but MAPBLEND is no longer a fix candidate.
+- **Corrected fragment mapping.** `%2416` is the sampled image colour (after the gamma LUT),
+  not the framebuffer-fetch destination; it is zero only when `fc_image_count==0`. `%77` is
+  `fc_texture_function`; `%85` is `fc_dest_index`. Blend 54 is the shader's "no blend"
+  sentinel (`%6816 = icmp ne i8 %79, 54`): when false, `%8456` takes `%8457 = %6886`, the
+  source sample, and bypasses the blend math. For the map `%6886 = %6815 = %2416`, so the
+  IR says the map draw writes the sampled map; the fault is the sample at runtime or the
+  destination/attachment path.
+- **Output routing.** With the map's `fc_dest_index=0`, color0 is
+  `%8486 = %8468 = %8457 = %6886` (source); color1/color2 are `%279`/`%278`
+  (dest_1/dest_2). The pipeline says `fc_attachment_count=2`, but pass logging only tracked
+  color attachment 0, so attachment 1 is unverified.
+- **Pass evidence.** The map draws go to `pass target 125/124`, which are also the display
+  surfaces (`display surface 124/125`); the compositor passes logged so far are
+  `load 1 store 1`, and the card is drawn after the map into the same target at
+  `scissor 0,1461 1125x975`. The display probe at command-buffer completion still reads
+  `mean 0.1 0.1 0.1 center 0,0,0`, so either the map pass writes black or a later operation
+  wipes it.
+- **New probes (source, host `clang -fsyntax-only` passes).**
+  - `SWEETMTL_PASSDIAG=1`: at the end of the map pass, blit color attachment 0
+    (1125x2436) to a shared buffer and log
+    `passdiag target N status S mean R G B alpha A nonzero P% center ... upper ...`;
+    writes `/var/local/pass-target.raw` (tight rows, 1125*4 = 4500 bytes, 10,962,000
+    bytes total).
+  - `SWEETMTL_MAPBLIT=1`: copy the bound map texture over rows 0..1460 of the pass target
+    with blits, bypassing the fragment shader, and log
+    `mapblit copied/refused texture N -> target T`; row 1461+ (the card) is preserved.
+  - The `compositor maps draw` line now includes the map pass's `load`, `store` and
+    `clear` values.
+- **Next test.** Build via `userland`, install over Wi-Fi with pull-back verification, then:
+  1. Truncate `/var/local/mtl2.log`, `/var/local/pass-target.raw` and the display/drawable
+     raws; keep `SWEETMTL_DESTFIX=1` and `SWEETMTL_MAPDIAG=1`, add `SWEETMTL_PASSDIAG=1`.
+  2. Restart `backboardd`, launch Maps, wait, pull the log and raw.
+  3. Blue `passdiag` (`~33 57 130`) means the shader wrote the map and the loss is later
+     (display pass/attachment/store); black means the sample/output is the fault. Then run
+     the same setup with `SWEETMTL_MAPBLIT=1` (plus `PASSDIAG=1`) to see whether the target
+     path itself can carry the map to the screen.
 
 ### Maps: the map frame is presented, then a grey clear replaces it (2026-11-29)
 

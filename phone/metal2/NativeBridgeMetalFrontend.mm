@@ -558,7 +558,8 @@ static std::string quartzCoreCallers();
    else if(!strcmp(c.name,"fc_has_image_0A") && v==1)mapHasImage0A=true;
    else if(!strcmp(c.name,"fc_texture_function") && v==1)mapTexture1=true;
    else if(!strcmp(c.name,"fc_dest_count") && v==0)mapDestZero=true;
-   else if(!strcmp(c.name,"fc_blend_function") && v==36)mapBlend36=true;
+   // The journal prints this constant in hex (`49:36`), so the value is 0x36 = 54, not 36.
+   else if(!strcmp(c.name,"fc_blend_function") && v==54)mapBlend36=true;
   }
  }
  // SWEETMTL_DESTFIX=1: QuartzCore specialises the compositor's map draw with fc_dest_count=0
@@ -575,12 +576,9 @@ static std::string quartzCoreCallers();
   static std::atomic<uint64_t> destFixLogs;
   if(destFixLogs.fetch_add(1)<8)NBLOG(@"native-metal: destfix %@ fc_dest_count 0 -> 1",name);
  }
- // SWEETMTL_MAPBLEND=1: even with has_dest_0 true, blend 36 is a difference-style equation
- // (src + dst - 2*dst*src.a) whose output alpha is src.a*dst.a and whose RGB is clamped to
- // that alpha, so it depends on the framebuffer-fetch destination. ONLYMAP kept the destination
- // opaque and the result was still black, so the fetch (or a zero destination) is suspect. The
- // map is an opaque full-screen quad, so function 1 (source) writes the sampled map directly and
- // bypasses the fetch; function 0 is the shader's "zero" case, not a replace.
+ // SWEETMTL_MAPBLEND=1: blend 0x36 (54) is the shader's "undefined" sentinel. The fragment IR
+ // returns the source directly for it, so this is now only a probe: function 1 (source) should
+ // produce the same colour through the normal blend switch and proves the switch is the path.
  static int mapBlend=-1;
  if(mapBlend<0){const char *value=getenv("SWEETMTL_MAPBLEND");mapBlend=value && *value && *value!='0';}
  if(mapBlend && mapImage && mapHasImage0A && mapTexture1 && mapDestZero && mapBlend36) {
@@ -588,7 +586,7 @@ static std::string quartzCoreCallers();
   for(NmbConstant &c:constants)
    if(c.name && !strcmp(c.name,"fc_blend_function")){c.bytes=&source;c.length=1;}
   static std::atomic<uint64_t> mapBlendLogs;
-  if(mapBlendLogs.fetch_add(1)<8)NBLOG(@"native-metal: mapblend %@ fc_blend_function 36 -> 1",name);
+  if(mapBlendLogs.fetch_add(1)<8)NBLOG(@"native-metal: mapblend %@ fc_blend_function 54 -> 1",name);
  }
  const uint64_t functionBegan=nowUs();
  NmbFunction *handle=nmb_function_new_specialized(_handle,name.UTF8String,constants.data(),(uint32_t)constants.size());gTimeFunction.add(functionBegan);
@@ -837,6 +835,16 @@ static NmbBuffer *gMapReadbackBuffer;
 static NBTexture *gMapReadbackTexture;
 static BOOL gMapReadbackPending,gMapReadbackInFlight;
 static std::atomic<uint64_t> gMapReadbacks;
+// The map draw's own colour attachment: the pass clears it to (0,0,0,0), the fragment writes the
+// map into it, and a later pass samples it. Reading it back after the map pass separates "the
+// fragment wrote black" from "the display pass lost the colour". SWEETMTL_MAPBLIT=1 instead copies
+// the bound map texture over that attachment with blits, bypassing the fragment shader.
+static NBTexture *gCompositorPassTexture;
+static NBTexture *gCompositorMapTexture;
+static BOOL gCompositorPassMapDraw;
+static NmbBuffer *gCompositorPassProbeBuffer;
+static std::atomic<uint64_t> gCompositorPassProbes;
+static std::atomic<uint64_t> gCompositorMapBlits;
 @interface NBEncoder : NBObject
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
@@ -917,6 +925,81 @@ static void issueCompositorMapReadback(NBCommandBuffer *commandBuffer) {
         (unsigned long)cb.status,r/pixels,g/pixels,b/pixels,a/pixels,100.0*nonzero/pixels,p[2],p[1],p[0],p[3]);
  }];
 }
+static bool compositorPassDiag(void) {
+ static int enabled=-1;
+ if(enabled<0){const char *value=getenv("SWEETMTL_PASSDIAG");enabled=value && *value && *value!='0';}
+ return enabled!=0;
+}
+static bool compositorMapBlit(void) {
+ static int enabled=-1;
+ if(enabled<0){const char *value=getenv("SWEETMTL_MAPBLIT");enabled=value && *value && *value!='0';}
+ return enabled!=0;
+}
+// Called at the end of the pass that held the map draw. The pass target is an IOSurface-backed
+// 1125x2436 texture (target 124/125 in the journal), so a blit can read it after the draw and a
+// second blit can put the bound map texture back into it. Both are ordered inside the frame that
+// owns the surface, before any later pass samples it.
+static void issueCompositorPassProbe(NBCommandBuffer *commandBuffer) {
+ if(!gCompositorPassTexture || !gCompositorPassTexture.surface || !commandBuffer.handle)return;
+ if(commandBuffer.failedLocally)return;
+ IOSurfaceRef surface=gCompositorPassTexture.surface;
+ const uint64_t width=IOSurfaceGetWidth(surface),height=IOSurfaceGetHeight(surface);
+ if(!width || !height || width>4096 || height>4096)return;
+ const uint64_t pixels=width*height,row=width*4,bytes=row*height;
+ if(!gCompositorPassProbeBuffer)gCompositorPassProbeBuffer=nmb_buffer_new(gDevice,bytes,MTLResourceStorageModeShared,nullptr);
+ if(!gCompositorPassProbeBuffer){NBLOG(@"native-metal: passdiag buffer refused: %@",lastError());return;}
+ NmbEncoder *blit=nmb_blit_encoder_new(commandBuffer.handle);
+ if(!blit){NBLOG(@"native-metal: passdiag encoder refused: %@",lastError());return;}
+ const uint64_t origin[3]={0,0,0},extent[3]={width,height,1};
+ const bool diag=compositorPassDiag() && gCompositorPassProbes.load()<1;
+ const bool copy=compositorMapBlit() && gCompositorMapTexture && gCompositorMapTexture.surface &&
+   gCompositorMapBlits.load()<8 && IOSurfaceGetWidth(gCompositorMapTexture.surface)==width &&
+   IOSurfaceGetHeight(gCompositorMapTexture.surface)==height;
+ if(copy) {
+  // Leave the card's rows alone: the compositor draws the card after the map into the same
+  // target, and a full-height blit here would cover it. 1461 px is the card's scissor top.
+  const uint64_t copyHeight=MIN(height,(uint64_t)1461);
+  const uint64_t copyExtent[3]={width,copyHeight,1},copyBytes=row*copyHeight;
+  bool ok=nmb_blit_texture_to_buffer(blit,gCompositorMapTexture.handle,0,0,origin,copyExtent,
+      gCompositorPassProbeBuffer,0,row,copyBytes);
+  if(ok)ok=nmb_blit_buffer_to_texture(blit,gCompositorPassProbeBuffer,0,row,copyBytes,copyExtent,
+      gCompositorPassTexture.handle,0,0,origin);
+  if(ok)gCompositorMapBlits++;
+  const uint32_t sourceID=gCompositorMapTexture.surface?IOSurfaceGetID(gCompositorMapTexture.surface):0;
+  NBLOG(@"native-metal: mapblit %s texture %u -> target %u %llux%llu",
+        ok?"copied":"refused",sourceID,gCompositorPassTarget,
+        (unsigned long long)width,(unsigned long long)copyHeight);
+ }
+ bool read=false;
+ if(diag) {
+  read=nmb_blit_texture_to_buffer(blit,gCompositorPassTexture.handle,0,0,origin,extent,
+      gCompositorPassProbeBuffer,0,row,bytes);
+  if(read)gCompositorPassProbes++;
+  else NBLOG(@"native-metal: passdiag read refused: %@",lastError());
+ }
+ nmb_encoder_end(blit);
+ if(!read)return;
+ NmbBuffer *buffer=gCompositorPassProbeBuffer;
+ const uint32_t target=gCompositorPassTarget;
+ [(id<MTLCommandBuffer>)commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+  const uint8_t *p=(const uint8_t *)nmb_buffer_contents(buffer);
+  if(!p){NBLOG(@"native-metal: passdiag no contents");return;}
+  double r=0,g=0,b=0,a=0;uint64_t nonzero=0,n=0;
+  for(uint64_t i=0;i<pixels;i+=97) {
+   const uint8_t *q=p+i*4;
+   b+=q[0];g+=q[1];r+=q[2];a+=q[3];
+   if(q[0]+q[1]+q[2]>12)nonzero++;
+   n++;
+  }
+  const uint8_t *center=p+(height/2)*row+(width/2)*4;
+  const uint8_t *upper=p+(height/8)*row+(width/2)*4;
+  NBLOG(@"native-metal: passdiag target %u status %lu mean %.1f %.1f %.1f alpha %.1f nonzero %.1f%% center %u %u %u %u upper %u %u %u %u",
+        target,(unsigned long)cb.status,r/n,g/n,b/n,a/n,100.0*nonzero/n,
+        center[2],center[1],center[0],center[3],upper[2],upper[1],upper[0],upper[3]);
+  FILE *file=fopen("/var/local/pass-target.raw","wb");
+  if(file){fwrite(p,1,pixels*4,file);fclose(file);}
+ }];
+}
 @implementation NBEncoder
 - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
 - (bool)check:(bool)ok what:(const char *)what {
@@ -932,6 +1015,10 @@ static void issueCompositorMapReadback(NBCommandBuffer *commandBuffer) {
  if(self.compositor && gMapReadbackPending) {
   gMapReadbackPending=NO;
   issueCompositorMapReadback(_commandBuffer);
+ }
+ if(self.compositor && gCompositorPassMapDraw) {
+  gCompositorPassMapDraw=NO;
+  issueCompositorPassProbe(_commandBuffer);
  }
 }
 - (void)insertDebugSignpost:(NSString *)s {(void)s;}
@@ -1269,7 +1356,7 @@ static void logCompositorMapDiag(NBTexture *texture,unsigned slot) {
 }
 static void logCompositorTrace(const char *kind,unsigned long count,long baseVertex);
 static void logCompositorMapsDraw(const char *kind,unsigned long count) {
- if(!compositorLogging() || !gCompositorMapsImported.load())return;
+ if(!compositorPassDiag() && !compositorMapBlit() && (!compositorLogging() || !gCompositorMapsImported.load()))return;
  NBTexture *bound=nil;unsigned slot=0;
  for(unsigned i=0;i<8 && !bound;i++) {
   NBTexture *candidate=gCompositorDrawTextures[i];
@@ -1281,6 +1368,8 @@ static void logCompositorMapsDraw(const char *kind,unsigned long count) {
  }
  const uint32_t texture=compositorTextureID(bound);
  if(!texture)return;
+ gCompositorMapTexture=bound;
+ gCompositorPassMapDraw=YES;
  if(compositorMapReadback() && gMapReadbacks.load()<4) {
   gMapReadbackTexture=bound;
   gMapReadbackPending=YES;
@@ -1288,8 +1377,10 @@ static void logCompositorMapsDraw(const char *kind,unsigned long count) {
  if(gCompositorMapsDrawLogs++<96) {
   const MTLScissorRect r=gCompositorLastScissor;
   const MTLViewport v=gCompositorLastViewport;
-  NBLOG(@"native-metal: compositor maps draw %s %lu slot %u texture %u pass target %u off %lu scissor %llu,%llu %llux%llu viewport %.1f,%.1f %.1fx%.1f",
-        kind,count,slot,texture,gCompositorPassTarget,(unsigned long)gCompositorVertexOffset,
+  NBLOG(@"native-metal: compositor maps draw %s %lu slot %u texture %u pass target %u load %lu store %lu clear %.3f %.3f %.3f %.3f off %lu scissor %llu,%llu %llux%llu viewport %.1f,%.1f %.1fx%.1f",
+        kind,count,slot,texture,gCompositorPassTarget,gCompositorPassLoad,gCompositorPassStore,
+        gCompositorPassClear[0],gCompositorPassClear[1],gCompositorPassClear[2],gCompositorPassClear[3],
+        (unsigned long)gCompositorVertexOffset,
         (unsigned long long)r.x,(unsigned long long)r.y,
         (unsigned long long)r.width,(unsigned long long)r.height,v.originX,v.originY,v.width,v.height);
  }
@@ -1754,6 +1845,9 @@ static void scheduled(void *context);
   id passTarget=d.colorAttachments[0].texture;
   gCompositorPassTarget=([passTarget isKindOfClass:[NBTexture class]] && [(NBTexture *)passTarget surface])?
     IOSurfaceGetID([(NBTexture *)passTarget surface]):0;
+  gCompositorPassTexture=([passTarget isKindOfClass:[NBTexture class]] && [(NBTexture *)passTarget surface])?
+    (NBTexture *)passTarget:nil;
+  gCompositorPassMapDraw=NO;
   gCompositorPassClear[0]=d.colorAttachments[0].clearColor.red;
   gCompositorPassClear[1]=d.colorAttachments[0].clearColor.green;
   gCompositorPassClear[2]=d.colorAttachments[0].clearColor.blue;
