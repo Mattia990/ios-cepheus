@@ -34,15 +34,18 @@ Last updated **2026-11-30** (newest work first under "Start here"). Read this fi
     (1125x2436) to a shared buffer and log
     `passdiag target N status S mean R G B alpha A nonzero P% center ... upper ...`;
     writes `/var/local/pass-target.raw` (tight rows, 1125*4 = 4500 bytes, 10,962,000
-    bytes total).
+    bytes total). If the pass has a second format-80 attachment of the same size, it reads a
+    64x64 centre patch too, logs `passdiag1 target N ...`, and writes
+    `/var/local/pass-target1.raw`; the map-draw line prints its `attach1` surface ID.
   - `SWEETMTL_MAPBLIT=1`: copy the bound map texture over rows 0..1460 of the pass target
     with blits, bypassing the fragment shader, and log
     `mapblit copied/refused texture N -> target T`; row 1461+ (the card) is preserved.
   - The `compositor maps draw` line now includes the map pass's `load`, `store` and
     `clear` values.
 - **Next test.** Build via `userland`, install over Wi-Fi with pull-back verification, then:
-  1. Truncate `/var/local/mtl2.log`, `/var/local/pass-target.raw` and the display/drawable
-     raws; keep `SWEETMTL_DESTFIX=1` and `SWEETMTL_MAPDIAG=1`, add `SWEETMTL_PASSDIAG=1`.
+  1. Truncate `/var/local/mtl2.log`, `/var/local/pass-target.raw`,
+     `/var/local/pass-target1.raw` and the display/drawable raws; keep
+     `SWEETMTL_DESTFIX=1` and `SWEETMTL_MAPDIAG=1`, add `SWEETMTL_PASSDIAG=1`.
   2. Restart `backboardd`, launch Maps, wait, pull the log and raw.
   3. Blue `passdiag` (`~33 57 130`) means the shader wrote the map and the loss is later
      (display pass/attachment/store); black means the sample/output is the fault. Then run
