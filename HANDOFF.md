@@ -37,20 +37,36 @@ Last updated **2026-11-30** (newest work first under "Start here"). Read this fi
     bytes total). If the pass has a second format-80 attachment of the same size, it reads a
     64x64 centre patch too, logs `passdiag1 target N ...`, and writes
     `/var/local/pass-target1.raw`; the map-draw line prints its `attach1` surface ID.
-  - `SWEETMTL_MAPBLIT=1`: copy the bound map texture over rows 0..1460 of the pass target
-    with blits, bypassing the fragment shader, and log
-    `mapblit copied/refused texture N -> target T`; row 1461+ (the card) is preserved.
+  - `SWEETMTL_MAPBLIT=1`: copy the bound map texture over rows 132..1460 of every display
+    target after each compositor pass, bypassing the fragment shader, and log
+    `maprestore copied/refused texture N -> target T WxH load L store S clear ...`;
+    the status bar (0..131) and the card (1461+) are preserved.
   - The `compositor maps draw` line now includes the map pass's `load`, `store` and
     `clear` values.
-- **Next test.** Build via `userland`, install over Wi-Fi with pull-back verification, then:
-  1. Truncate `/var/local/mtl2.log`, `/var/local/pass-target.raw`,
-     `/var/local/pass-target1.raw` and the display/drawable raws; keep
-     `SWEETMTL_DESTFIX=1` and `SWEETMTL_MAPDIAG=1`, add `SWEETMTL_PASSDIAG=1`.
-  2. Restart `backboardd`, launch Maps, wait, pull the log and raw.
-  3. Blue `passdiag` (`~33 57 130`) means the shader wrote the map and the loss is later
-     (display pass/attachment/store); black means the sample/output is the fault. Then run
-     the same setup with `SWEETMTL_MAPBLIT=1` (plus `PASSDIAG=1`) to see whether the target
-     path itself can carry the map to the screen.
+- **PASSDIAG result (2026-11-30).** The probe fired once:
+  `passdiag target 52 status 4 mean 31.8 60.7 127.1 alpha 255.0 nonzero 100.0% center 28 61 143 255 upper 33 57 130 255`.
+  Status 4 is completed, so the map pass really writes the blue map into the display
+  target. The raw files are 0 bytes, but the computed stats come from the same buffer.
+- **MAPBLIT result (2026-11-30).** Eight `mapblit copied texture 99/100/101 -> target
+  86/87 1125x1461` lines, then the display still reads `center 0,0,0 upper 0,0,0` and the
+  same 4x4 grid. The blit is encoded at the end of the map pass, but the card pass
+  (`scissor 0,1461 1125x975`) is encoded after it on the same display surface, so a later
+  pass overwrites the map before scanout. A single map-pass blit cannot survive.
+- **Fix under test (source).** `SWEETMTL_MAPBLIT=1` now runs `issueCompositorMapRestore` at
+  the end of *every* compositor pass whose target is a registered 1125x2436 display
+  surface, not just the map pass. It re-blits the last map texture into rows 132..1460 after
+  the card pass (and any later pass), so the status bar (0..131) and the card's rows are
+  never covered. It logs
+  `maprestore copied/refused texture N -> target T WxH load L store S clear ...` for the
+  first 24 restores. Host `clang -fsyntax-only` passes.
+- **Next test.** Build via `userland`, install over Wi-Fi with pull-back verification, set
+  `SWEETMTL_MAPBLIT=1` (keep `DESTFIX=1`, `MAPDIAG=1`, `MAPREADBACK=1`, `PASSDIAG=1`),
+  truncate `/var/local/mtl2.log` and the old raws, restart `backboardd`, launch Maps, pull
+  the log. Success = the `D display` rows show blue `center`/`upper` and the `G display`
+  grid is bright in the map rows, with the card still at rows 1461+. The `maprestore`
+  lines also reveal the card pass's `load`/`store`/`clear`; `load 2` confirms the wipe.
+  If the card pass is skipped, it is a resolve pass and the restore must target the
+  resolve texture instead.
 
 ### Maps: the map frame is presented, then a grey clear replaces it (2026-11-29)
 

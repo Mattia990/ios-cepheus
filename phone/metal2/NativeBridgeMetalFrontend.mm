@@ -838,7 +838,10 @@ static std::atomic<uint64_t> gMapReadbacks;
 // The map draw's own colour attachment: the pass clears it to (0,0,0,0), the fragment writes the
 // map into it, and a later pass samples it. Reading it back after the map pass separates "the
 // fragment wrote black" from "the display pass lost the colour". SWEETMTL_MAPBLIT=1 instead copies
-// the bound map texture over that attachment with blits, bypassing the fragment shader.
+// the bound map texture over that attachment with blits, bypassing the fragment shader. The copy
+// runs at the end of every display-target pass: the compositor's card pass follows the map pass
+// and can clear the surface again, so a single copy at the map pass does not survive. It covers
+// rows 132..1460, leaving the status bar and the card's rows alone.
 static NBTexture *gCompositorPassTexture;
 static NBTexture *gCompositorPassTexture1;
 static NBTexture *gCompositorMapTexture;
@@ -848,7 +851,8 @@ static NmbBuffer *gCompositorPassProbeBuffer;
 static NmbBuffer *gCompositorPassProbeBuffer1;
 static std::atomic<uint64_t> gCompositorPassProbes;
 static std::atomic<uint64_t> gCompositorPassProbes1;
-static std::atomic<uint64_t> gCompositorMapBlits;
+static std::atomic<uint64_t> gCompositorMapRestores;
+static NmbBuffer *gCompositorMapRestoreBuffer;
 @interface NBEncoder : NBObject
 @property(nonatomic) NmbEncoder *handle;
 @property(nonatomic,strong) NBCommandBuffer *commandBuffer;
@@ -956,24 +960,6 @@ static void issueCompositorPassProbe(NBCommandBuffer *commandBuffer) {
  if(!blit){NBLOG(@"native-metal: passdiag encoder refused: %@",lastError());return;}
  const uint64_t origin[3]={0,0,0},extent[3]={width,height,1};
  const bool diag=compositorPassDiag() && gCompositorPassProbes.load()<1;
- const bool copy=compositorMapBlit() && gCompositorMapTexture && gCompositorMapTexture.surface &&
-   gCompositorMapBlits.load()<8 && IOSurfaceGetWidth(gCompositorMapTexture.surface)==width &&
-   IOSurfaceGetHeight(gCompositorMapTexture.surface)==height;
- if(copy) {
-  // Leave the card's rows alone: the compositor draws the card after the map into the same
-  // target, and a full-height blit here would cover it. 1461 px is the card's scissor top.
-  const uint64_t copyHeight=MIN(height,(uint64_t)1461);
-  const uint64_t copyExtent[3]={width,copyHeight,1},copyBytes=row*copyHeight;
-  bool ok=nmb_blit_texture_to_buffer(blit,gCompositorMapTexture.handle,0,0,origin,copyExtent,
-      gCompositorPassProbeBuffer,0,row,copyBytes);
-  if(ok)ok=nmb_blit_buffer_to_texture(blit,gCompositorPassProbeBuffer,0,row,copyBytes,copyExtent,
-      gCompositorPassTexture.handle,0,0,origin);
-  if(ok)gCompositorMapBlits++;
-  const uint32_t sourceID=gCompositorMapTexture.surface?IOSurfaceGetID(gCompositorMapTexture.surface):0;
-  NBLOG(@"native-metal: mapblit %s texture %u -> target %u %llux%llu",
-        ok?"copied":"refused",sourceID,gCompositorPassTarget,
-        (unsigned long long)width,(unsigned long long)copyHeight);
- }
  bool read=false,read1=false;
  if(diag) {
   read=nmb_blit_texture_to_buffer(blit,gCompositorPassTexture.handle,0,0,origin,extent,
@@ -1047,6 +1033,46 @@ static void issueCompositorPassProbe(NBCommandBuffer *commandBuffer) {
   }
  }];
 }
+// Re-apply the last map texture to a display target after any compositor pass. The map pass is
+// followed by the card pass on the same surface, and that pass can clear the target; a copy that
+// only runs at the end of the map pass is wiped. Copy rows 132..1460: the status bar owns 0..131
+// and the card's scissor top is 1461, so neither overlay is covered.
+static void issueCompositorMapRestore(NBCommandBuffer *commandBuffer) {
+ if(!compositorMapBlit())return;
+ if(!commandBuffer.handle || commandBuffer.failedLocally)return;
+ if(!gCompositorMapTexture || !gCompositorMapTexture.surface)return;
+ if(!gCompositorPassTexture || !gCompositorPassTexture.surface)return;
+ IOSurfaceRef source=gCompositorMapTexture.surface;
+ IOSurfaceRef target=gCompositorPassTexture.surface;
+ if(!isDisplaySurface(target))return;
+ const uint64_t width=IOSurfaceGetWidth(target),height=IOSurfaceGetHeight(target);
+ if(width!=1125 || height!=2436)return;
+ if(IOSurfaceGetWidth(source)!=width || IOSurfaceGetHeight(source)!=height)return;
+ const uint64_t mapTop=132,mapBottom=MIN(height,(uint64_t)1461);
+ if(mapBottom<=mapTop)return;
+ const uint64_t copyHeight=mapBottom-mapTop;
+ const uint64_t row=width*4,bytes=row*copyHeight;
+ if(!gCompositorMapRestoreBuffer)
+  gCompositorMapRestoreBuffer=nmb_buffer_new(gDevice,bytes,MTLResourceStorageModeShared,nullptr);
+ if(!gCompositorMapRestoreBuffer){NBLOG(@"native-metal: maprestore buffer refused: %@",lastError());return;}
+ NmbEncoder *blit=nmb_blit_encoder_new(commandBuffer.handle);
+ if(!blit){NBLOG(@"native-metal: maprestore encoder refused: %@",lastError());return;}
+ const uint64_t origin[3]={0,mapTop,0},extent[3]={width,copyHeight,1};
+ bool ok=nmb_blit_texture_to_buffer(blit,gCompositorMapTexture.handle,0,0,origin,extent,
+     gCompositorMapRestoreBuffer,0,row,bytes);
+ if(ok)ok=nmb_blit_buffer_to_texture(blit,gCompositorMapRestoreBuffer,0,row,bytes,extent,
+     gCompositorPassTexture.handle,0,0,origin);
+ nmb_encoder_end(blit);
+ const uint64_t n=gCompositorMapRestores++;
+ if(n<24) {
+  const uint32_t sourceID=IOSurfaceGetID(source);
+  NBLOG(@"native-metal: maprestore %s texture %u -> target %u %llux%llu load %lu store %lu clear %.3f %.3f %.3f %.3f",
+        ok?"copied":"refused",sourceID,gCompositorPassTarget,
+        (unsigned long long)width,(unsigned long long)copyHeight,
+        (unsigned long)gCompositorPassLoad,(unsigned long)gCompositorPassStore,
+        gCompositorPassClear[0],gCompositorPassClear[1],gCompositorPassClear[2],gCompositorPassClear[3]);
+ }
+}
 @implementation NBEncoder
 - (void)dealloc {if(_handle)nmb_encoder_discard(_handle);}
 - (bool)check:(bool)ok what:(const char *)what {
@@ -1067,6 +1093,9 @@ static void issueCompositorPassProbe(NBCommandBuffer *commandBuffer) {
   gCompositorPassMapDraw=NO;
   issueCompositorPassProbe(_commandBuffer);
  }
+ // Run for every pass into a display surface, not only the pass that held the map draw: the
+ // card pass follows and can clear the target, so the map must be re-applied after it too.
+ if(self.compositor) issueCompositorMapRestore(_commandBuffer);
 }
 - (void)insertDebugSignpost:(NSString *)s {(void)s;}
 - (void)pushDebugGroup:(NSString *)s {(void)s;}
