@@ -36,19 +36,26 @@ Last updated **2026-11-30** (newest work first under "Start here"). Read this fi
   131,177,59 upper 130,57,33` and `G display grid 4a48474b 494b4c4c 201d1e20 181c1b16`.
   The per-pass restore alone keeps the map; the earlier run's `MAPKEEP=1` was not doing the
   work.
-- **Deferred present still misses the compositor.** A minimal normal-style env
-  (`COMPOSITOR=1`, `CLEARBG=2`, `DESTFIX=1`, `MAPBLIT=1`, `PRESENT=deferred`, `MAPKEEP=0`)
-  presented eight frames but logged no `compositor import`, `compositor pass`, or
-  `maprestore`; display 189/190 stayed black. `PRESENT=wait` is still required for the
-  compositor to receive the app frames in this environment. That is the remaining
-  normal-operation blocker, not the restore.
-- **Next.** Source now defaults the restore on (`9f85153`; `SWEETMTL_MAPBLIT=0` disables
-  it), but the installed artifact is still the gated build. Rebuild via `userland`, then
-  fix or bypass the deferred-present handoff so normal env does not need `PRESENT=wait`,
-  and test a launch plus pan/zoom with `MAPKEEP=0`. The restore itself is proven with wait.
+- **Transaction present works without wait.** With `SWEETMTL_PRESENT=transaction` (no
+  `TX=0`, `MAPKEEP=0`) the compositor imported 3 frames and logged 8 `compositor pass`
+  and 24 `maprestore copied` lines. Display 272/273 read `D display mean 76.9 55.8 22.6
+  center 102,106,0 upper 130,57,33` and `G display grid 4a48474a 494b4b4e 1f1d1c1f
+  181c1b16`; `passdiag target 273 ... center 28 61 143 255`; `mapreadback mean 32.7 57.3
+  130.9`. The first presents logged `mode transaction (immediate)`, later ones
+  `transaction (deferred to completion)`: wrapping the completion-thread present in a
+  CATransaction is what makes the window server consume the frame.
+- **Deferred present still misses the compositor (A/B only).** A minimal env with
+  `PRESENT=deferred` presented eight frames but logged no `compositor import`,
+  `compositor pass`, or `maprestore`; display 189/190 stayed black. It is no longer the
+  default.
+- **Next.** Source defaults the restore on (`9f85153`) and non-transactional drawables to
+  transaction present (this commit); `SWEETMTL_MAPBLIT=0` and `SWEETMTL_PRESENT=deferred`
+  restore the old paths. The installed artifact still has both old defaults, so rebuild
+  via `userland`, then test a normal env (no `PRESENT`, `MAPBLIT` or `MAPKEEP`) plus a
+  pan/zoom.
 - **Phone.** Maps killed, `/var/local/mtl2-env` restored to `1a1e065c...` (no MAPBLIT),
-  `backboardd` restarted, `/var/local/mtl2.log` and raws truncated; ~376 MiB free; status
-  bar battery ~28%. Charge before the next heavy run.
+  `backboardd` restarted, `/var/local/mtl2.log` and raws truncated; ~376 MiB free; battery
+  25% (825/3300), external power connected but not charging. Charge before the next run.
 
 ### Maps: read the map pass target back after the draw (2026-11-30)
 

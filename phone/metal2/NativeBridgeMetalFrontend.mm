@@ -3937,7 +3937,10 @@ static PresentMode presentModeForDrawable(id drawable) {
   if(!strcmp(value,"main"))return PresentMain;
   if(!strcmp(value,"wait"))return PresentWait;
  }
- return drawablePresentsWithTransaction(drawable)?PresentWait:PresentDeferred;
+ // A deferred present runs on the command buffer's completion thread, where the window server
+ // did not consume the frame in this environment. A CATransaction around the present is what
+ // makes the handoff work; SWEETMTL_PRESENT=deferred keeps the old path for A/B.
+ return drawablePresentsWithTransaction(drawable)?PresentWait:PresentTransaction;
 }
 static const char *presentModeName(PresentMode mode) {
  return mode==PresentImmediate?"immediate":mode==PresentTransaction?"transaction":mode==PresentMain?"main":mode==PresentWait?"wait":"deferred";
