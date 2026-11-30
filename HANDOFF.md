@@ -33,11 +33,11 @@ Last updated **2026-11-30** (newest work first under "Start here"). Read this fi
   stayed black, so the per-pass restore is the differentiator. The display raws pulled
   after Maps was killed show the home screen with a stale map strip, so they are not the
   test frame; the live `D`/`G` probes and the log are the evidence.
-- **Next.** The fix is still gated by `SWEETMTL_MAPBLIT=1`; normal env has it off. Decide
-  whether to make the restore default-on (or keep the gate for one more run), rebuild, and
-  test a normal-env Maps launch plus a pan/zoom without `MAPKEEP`/`PRESENT=wait`. The
-  current result proves the restore survives the card pass, not yet that the map tracks a
-  live gesture in normal operation.
+- **Next.** The source now defaults the restore on; `SWEETMTL_MAPBLIT=0` disables it. The
+  installed artifact is still the gated build, so rebuild via `userland` before testing.
+  Then test a normal-env Maps launch plus a pan/zoom without `MAPKEEP`/`PRESENT=wait`.
+  The current result proves the restore survives the card pass, not yet that the map tracks
+  a live gesture in normal operation.
 - **Phone.** Maps killed, `/var/local/mtl2-env` restored to `1a1e065c...` (no MAPBLIT),
   `backboardd` restarted, `/var/local/mtl2.log` and raws truncated; ~388 MiB free; status
   bar battery ~28%. Charge before the next heavy run.

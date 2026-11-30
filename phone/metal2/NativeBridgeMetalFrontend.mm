@@ -940,7 +940,8 @@ static bool compositorPassDiag(void) {
 }
 static bool compositorMapBlit(void) {
  static int enabled=-1;
- if(enabled<0){const char *value=getenv("SWEETMTL_MAPBLIT");enabled=value && *value && *value!='0';}
+ // The map restore is the normal path now; SWEETMTL_MAPBLIT=0 is the escape hatch.
+ if(enabled<0){const char *value=getenv("SWEETMTL_MAPBLIT");enabled=!(value && *value && *value=='0');}
  return enabled!=0;
 }
 // Called at the end of the pass that held the map draw. The pass target is an IOSurface-backed
