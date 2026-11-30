@@ -29,17 +29,25 @@ Last updated **2026-11-30** (newest work first under "Start here"). Read this fi
   0/1 grid 4a48484b 4a4a4c4e 201d1e1e 181c1b16`.
 - **Conclusion.** The map survives the card pass; the earlier single map-pass blit was
   overwritten. The card pass still runs at 1461+ and the restore leaves it untouched. The
-  env still had `SWEETMTL_MAPKEEP=1`, but the previous single-blit run with the same env
-  stayed black, so the per-pass restore is the differentiator. The display raws pulled
-  after Maps was killed show the home screen with a stale map strip, so they are not the
-  test frame; the live `D`/`G` probes and the log are the evidence.
-- **Next.** The source now defaults the restore on; `SWEETMTL_MAPBLIT=0` disables it. The
-  installed artifact is still the gated build, so rebuild via `userland` before testing.
-  Then test a normal-env Maps launch plus a pan/zoom without `MAPKEEP`/`PRESENT=wait`.
-  The current result proves the restore survives the card pass, not yet that the map tracks
-  a live gesture in normal operation.
+  display raws pulled after Maps was killed show the home screen with a stale map strip, so
+  they are not the test frame; the live `D`/`G` probes and the log are the evidence.
+- **MAPKEEP is not needed.** Re-ran the same wait env with `SWEETMTL_MAPKEEP=0`: still 24
+  `maprestore copied` lines; display 242/243 read `D display mean 76.7 55.2 22.1 center
+  131,177,59 upper 130,57,33` and `G display grid 4a48474b 494b4c4c 201d1e20 181c1b16`.
+  The per-pass restore alone keeps the map; the earlier run's `MAPKEEP=1` was not doing the
+  work.
+- **Deferred present still misses the compositor.** A minimal normal-style env
+  (`COMPOSITOR=1`, `CLEARBG=2`, `DESTFIX=1`, `MAPBLIT=1`, `PRESENT=deferred`, `MAPKEEP=0`)
+  presented eight frames but logged no `compositor import`, `compositor pass`, or
+  `maprestore`; display 189/190 stayed black. `PRESENT=wait` is still required for the
+  compositor to receive the app frames in this environment. That is the remaining
+  normal-operation blocker, not the restore.
+- **Next.** Source now defaults the restore on (`9f85153`; `SWEETMTL_MAPBLIT=0` disables
+  it), but the installed artifact is still the gated build. Rebuild via `userland`, then
+  fix or bypass the deferred-present handoff so normal env does not need `PRESENT=wait`,
+  and test a launch plus pan/zoom with `MAPKEEP=0`. The restore itself is proven with wait.
 - **Phone.** Maps killed, `/var/local/mtl2-env` restored to `1a1e065c...` (no MAPBLIT),
-  `backboardd` restarted, `/var/local/mtl2.log` and raws truncated; ~388 MiB free; status
+  `backboardd` restarted, `/var/local/mtl2.log` and raws truncated; ~376 MiB free; status
   bar battery ~28%. Charge before the next heavy run.
 
 ### Maps: read the map pass target back after the draw (2026-11-30)
