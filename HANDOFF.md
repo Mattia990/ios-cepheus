@@ -68,11 +68,15 @@ the cause candidate and the next experiment.
   `surfaceLooksLikeMap` on every 1125x2436 bound texture. `surfaceMean` flushes the whole
   ~10.7 MiB allocation and samples it; within a pass the binding persists, so the flush
   repeats per draw. The restore adds two ~6 MB blits per triggering pass.
-- **Next.** Cache the map classification per `IOSurfaceID` (re-check at most once per
-  second), add a real restore counter, then try one restore per display target per frame.
-  Measure with `COMPOSITOR=1` and with `MAPBLIT=0` + `COMPOSITOR=0` to separate the
-  diagnostic cost from the restore cost. This needs no kernel flash and can be tested as
-  soon as the battery can survive a run.
+- **Change staged (2026-12-03, userland, not built).** `surfaceLooksLikeMap` now caches
+  its answer per `IOSurfaceID` for one second, so the ~10.7 MiB dcache flush runs once
+  per surface per second instead of per draw. The commit telemetry's `K` rows now carry
+  `mr`, the number of map restores issued between consecutive commits, so the restore
+  cost is measurable per frame. Next: build via the `userland` workflow, install
+  `SweetMetal2`, and measure with `COMPOSITOR=1` and with `MAPBLIT=0` + `COMPOSITOR=0`
+  to separate the diagnostic cost from the restore cost. Then decide whether to defer
+  the restore to one per display target per commit (the current code restores after
+  every map/full/clear pass). No kernel flash is needed.
 
 **3. Auto-brightness and rotation (shared sensor prerequisite).**
 - **Observation.** The kernel publishes the fake `AppleARMBacklight` and drives the panel
@@ -130,6 +134,10 @@ flash last.
   the next poll: APSD 8 (**DCP**), ICL 10 -> **30**, AICL 30, `RawIBATT` 445 -> 64485
   (**-217 -> +513 mA**), `IsCharging=Yes`, charger state 4. Wall charging is fixed at
   1.5 A; `cepheuscharger=9` is the APSD-selected variant for a daily image.
+- **Daily image verified (2026-12-03).** Cold boot of
+  `work/boot/runs/smb5-daily.img` (`cepheuscharger=9`, 86400 s), then the wall charger:
+  APSD 8 (**DCP**), `RawICL=RawICLMax=AICLICL=30` (1.5 A), `IsCharging=Yes`,
+  **+385 mA** at 4405 mV, 3036/3300. The APSD-selected mode works for daily use.
 - **State.** The daily image is now flashed in `boot`:
   `work/boot/runs/smb5-daily.img` (SHA-256
   `7966ca950bd8a45db930be3474cc6f40ad1b7ce7fcd13dec9aab3421b62cd633`,

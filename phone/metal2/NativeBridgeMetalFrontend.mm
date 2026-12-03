@@ -63,7 +63,7 @@ static std::atomic<uint64_t> gResourceChecks,gResourceSkipped;
 static Timed gTimeSurfaceFlush;
 static std::atomic<uint64_t> gSurfaceFlushBytes,gSurfaceFlushDuplicates;
 struct EncodedWork {uint32_t passes,draws,dispatches,blits;uint64_t pixels;};
-struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
+struct CommitRecord {uint64_t committedUs=0,callbackUs=0,ageUs=0,mapRestores=0;int64_t scheduledUs=-1;uint32_t index=0;EncodedWork work={};};
 static CommitRecord gCommitRing[32];
 static std::mutex gCommitLock;
 static std::mutex gProblemLock;
@@ -1266,10 +1266,38 @@ static uint32_t compositorTextureID(NBTexture *texture) {
 // The compositor draws the gray VKMapView backdrop before the map. Only spend the geometry dump
 // budget on a warm, map-like surface: the backdrop's mean is about 47/45/43, the map's is >100
 // in red. A channel-sampled mean is enough and matches the import/probe lines.
+//
+// This runs for every bound texture of every compositor draw, and surfaceMean flushes the whole
+// allocation, so the classification is cached per IOSurfaceID and refreshed at most once per
+// second. The layer is redrawn at display rate; a one-second stale answer only delays the dump
+// budget or a restore that follows.
+struct SurfaceMapCacheEntry {uint32_t id; uint64_t timeUs; bool map;};
+static const unsigned kSurfaceMapCacheEntries=16;
+static SurfaceMapCacheEntry gSurfaceMapCache[kSurfaceMapCacheEntries];
+static std::mutex gSurfaceMapCacheLock;
 static bool surfaceLooksLikeMap(IOSurfaceRef surface) {
+ if(!surface)return false;
+ const uint32_t id=IOSurfaceGetID(surface);
+ const uint64_t now=nowUs();
+ {
+  std::lock_guard<std::mutex> lock(gSurfaceMapCacheLock);
+  for(unsigned i=0;i<kSurfaceMapCacheEntries;i++)
+   if(gSurfaceMapCache[i].id==id && now-gSurfaceMapCache[i].timeUs<1000000ULL)
+    return gSurfaceMapCache[i].map;
+ }
  double mean[3]={-1,-1,-1};
- if(!surface || !surfaceMean(surface,mean))return false;
- return mean[0]>80.0;
+ if(!surfaceMean(surface,mean))return false; // no cache: the surface may not be ready yet
+ const bool map=mean[0]>80.0;
+ {
+  std::lock_guard<std::mutex> lock(gSurfaceMapCacheLock);
+  unsigned slot=0;
+  for(unsigned i=0;i<kSurfaceMapCacheEntries;i++) {
+   if(gSurfaceMapCache[i].id==id || !gSurfaceMapCache[i].id){slot=i;break;}
+   if(gSurfaceMapCache[i].timeUs<gSurfaceMapCache[slot].timeUs)slot=i;
+  }
+  gSurfaceMapCache[slot]={id,now,map};
+ }
+ return map;
 }
 // SWEETMTL_COMPOSITOR_ONLYMAP=1 encodes only the compositor draws that bind a map-like texture.
 // The pass is forced to clear, so the display target shows exactly the map quad: full-screen if
@@ -2123,6 +2151,7 @@ static void scheduled(void *context);
   const uint32_t index=(uint32_t)(gCommits.fetch_add(1)+1);self.commitIndex=index;
   CommitRecord &r=gCommitRing[index%32];
   r={};r.index=index;r.committedUs=self.committedUs;r.ageUs=self.committedUs-createdUs;r.work=encodedWork;
+  r.mapRestores=gCompositorMapRestores.load();
  }
  dispatch_group_enter(_handlers);
  dispatch_group_enter(_schedulingHandlers);
@@ -4411,8 +4440,14 @@ extern "C" size_t native_bridge_metal_telemetry(char *out,size_t size) {
   for(uint32_t k=0;k<20 && k<newest;k++) {
    const CommitRecord &r=gCommitRing[(newest-k)%32];
    if(r.index!=newest-k)continue;
-   row("K%u t=%llu.%03llus rp%u dr%u kpx%llu cs%u bl%u ctc=%lluus",r.index,(unsigned long long)(r.committedUs/1000000),(unsigned long long)((r.committedUs/1000)%1000),
-    r.work.passes,r.work.draws,(unsigned long long)(r.work.pixels>>10),r.work.dispatches,r.work.blits,(unsigned long long)r.callbackUs);
+   uint64_t restores=0;
+   if(r.index>1) {
+    const CommitRecord &previous=gCommitRing[(r.index-1)%32];
+    if(previous.index==r.index-1)restores=r.mapRestores-previous.mapRestores;
+   }
+   row("K%u t=%llu.%03llus rp%u dr%u kpx%llu cs%u bl%u mr%llu ctc=%lluus",r.index,(unsigned long long)(r.committedUs/1000000),(unsigned long long)((r.committedUs/1000)%1000),
+    r.work.passes,r.work.draws,(unsigned long long)(r.work.pixels>>10),r.work.dispatches,r.work.blits,
+    (unsigned long long)restores,(unsigned long long)r.callbackUs);
    if(k<4)row("E%u age=%lluus scheduled=%lldus",r.index,(unsigned long long)r.ageUs,(long long)r.scheduledUs);
   }
  }
