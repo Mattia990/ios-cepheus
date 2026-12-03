@@ -548,8 +548,8 @@ Of the ~81 original ios-sweet kernel patches:
   reason, firmware prefix, AOP image name, APCS doorbell bits, rails and step
   count from a board entry. A third entry is the sensor core (`slpi=1`): PAS
   12, SMEM host 3, items 430/481/424, `/fw/slpi.mdt` + `/fw/slpi.b*`, APCS
-  bits 24/26, `lcx.lvl`/`lmx.lvl`, memory `0x97b00000` + 20 MB, 10 steps (QRTR
-  but no APR). Sensors-only runs skip the audio, mic, SLIMbus and battery
+  bits 24/26, `lcx.lvl`/`lmx.lvl`, memory `0x97b00000` + 20 MB, 11 steps (QRTR
+  and the SSC QMI, but no APR). Sensors-only runs skip the audio, mic, SLIMbus and battery
   bring-up/teardown. Built and staged; the stock firmware is extracted from the
   phone's modem partition (`tools/cepheus-audio-fw-extract.sh`).
 - 0164 SLPI relocation: the stock image's lowest paddr is `0x97300000`, below
@@ -566,7 +566,24 @@ Of the ~81 original ios-sweet kernel patches:
   process's timer client (`TMR_CLNT_1`) starved and the virtual dog bit 40 s
   after the DSP came up. The slpi board entry now keeps its
   `lcx.lvl`/`lmx.lvl` level-384 votes after the handover instead of giving them
-  back.
+  back. `slpi5` confirms the handover line says "ours is kept" but the DSP still
+  gives up exactly 40.0 s after "up" with the same message, so the rails are not
+  the cause.
+- 0166 SLPI SSC QMI: step 11 of the sensor-core board opens a QRTR client to
+  service `0x190` and sends libssc's Control request (QMI message `0x20`, Data
+  TLV `0x01` = 16-bit length + `SscClientRequest`, Report Type TLV `0x10` =
+  large). The first request is SUID discovery for `ambient_light` (UID
+  `0xabab...` both halves, message 512). The firmware's `dog_virtual_user.c`
+  has "USER-PD DOG detects stalled initialization"; the sensor process reads
+  `/persist/sensors/registry/config` and `/vendor/etc/sensors/config`, which
+  stock Android serves through `sscrpcd`/`hexagonrpcd` (libssc's warning is
+  "registry sensor unavailable, is hexagonrpcd running?") and the DSP's
+  `fastrpcglink-apps-dsp` channel; the files themselves are JSON (the pulled
+  `registry` tree has 171 of them, e.g. `shtw2_0_platform.ambient_temperature`).
+  Over QRTR the QMI header's length field counts only the TLVs (libqmi sends
+  `qmi_message_get_data`: 7-byte service header + TLVs). The client test decides
+  whether a connected AP client unblocks init or whether the registry/FastRPC
+  path is required.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

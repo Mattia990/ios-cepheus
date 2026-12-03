@@ -1,0 +1,316 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index 5b5764c..9a051db 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -52,7 +52,8 @@
+  *  10  talks   QRTR on that channel: hello both ways, and the services the DSP tells of, written
+  *              down for adsp_listen seconds (default 3)
+  *  11  talks   APR, on the channel apr_audio_svc that the DSP opens and we answer as well: whether
+- *              the audio services are up, and which there are (see step_apr())
++ *              the audio services are up, and which there are (see step_apr()); on the sensor core
++ *              this step is its SSC service's QMI instead (see step_ssc())
+  *
+  * Once everything is up with adsp=1, the sound's path takes over (hakios.sound.c, boot-arg sound=N):
+  * hakios_adsp_apr() is how it speaks to the audio services (any service, port and token; what
+@@ -326,7 +327,7 @@ static const struct adsp_board {
+ 	uint8_t         pas_id;                 /* dt: qcom,pas-id */
+ 	uint16_t        smem_host;              /* dt: qcom,remote-pid of its SMP2P and GLINK */
+ 	uint16_t        smp2p_ours, smp2p_theirs, crash_reason;
+-	uint8_t         steps;                  /* how many steps apply (10 for the sensor-only SLPI: no APR) */
++	uint8_t         steps;                  /* how many steps apply (11 for the sensor-only SLPI: QRTR then SSC, no APR) */
+ 	bool            sensors_only;
+ 	bool            keep_proxy;             /* its rails stay ours after the handover (dt: qcom,keep-proxy-regs-on) */
+ 	const char *    firmware;               /* its image's name in /fw and the prefix of its files */
+@@ -340,7 +341,7 @@ static const struct adsp_board {
+ 	   qcom,smp2p-dsps (items 481/430, mbox 26), memory pil_slpi_region@97b00000; its dt
+ 	   keeps the proxy regulators on (qcom,keep-proxy-regs-on), so its rails stay ours */
+ 	{ "slpi", 0x86000000UL, 0x00200000u, 0x97b00000u, 0x01400000u, 0, 0x17c0000cu, 24, 26, 0, { "lcx.lvl", "lmx.lvl" }, 384,
+-	  12, 3, 430, 481, 424, 10, true, true, "slpi", "slpi" },
++	  12, 3, 430, 481, 424, 11, true, true, "slpi", "slpi" },
+ };
+ static const struct adsp_board *board = &adsp_boards[0];
+ 
+@@ -3391,7 +3392,264 @@ step_qrtr(void)
+ 	return qrtr_hellos != 0;
+ }
+ 
+-/* ---- step 11: APR ---------------------------------------------------------------------------------- */
++/* ---- step 11 (the sensor core): the SSC's QMI, spoken ------------------------------------------------- */
++
++/*
++ * The sensor core's service is QMI over QRTR: service 400 (0x190), version 1, instance 0. Android's
++ * libssc (and libqmi's qmi-service-ssc.json) is the reference for the framing: a QMI Control request
++ * (message 0x20) whose Data TLV (0x01) is a 16-bit length and a protobuf SscClientRequest, and whose
++ * Report Type TLV (0x10) is 1 (large). The answer is a Control response (0x20) with the client ID
++ * (0x10) and the service's answer (0x11); sensor data and the sensor core's own questions arrive as
++ * indications 0x21/0x22.
++ *
++ * The first request is the SUID sensor's: its UID is the placeholder 0xabab... in both halves, and
++ * its message 512 asks for the sensors of a data type ("ambient_light" here). The sensor core's own
++ * sensor_process asks the AP for its registry over this service; a client that is there to be asked
++ * is what this step adds (see the watchdog note in HANDOFF.md).
++ */
++#define SSC_SERVICE             0x190u
++#define SSC_CONTROL             0x20u
++#define SSC_REPORT_SMALL        0x21u
++#define SSC_REPORT_LARGE        0x22u
++
++static volatile uint32_t ssc_port, ssc_answered, ssc_answer;
++static volatile uint32_t ssc_client_low, ssc_client_high, ssc_reports;
++
++static void
++pb_varint(uint8_t *buf, uint32_t *at, uint64_t value)
++{
++	while (value >= 0x80) {
++		buf[(*at)++] = (uint8_t)(value | 0x80);
++		value >>= 7;
++	}
++	buf[(*at)++] = (uint8_t)value;
++}
++
++static void
++pb_tag(uint8_t *buf, uint32_t *at, uint32_t field, uint32_t wire)
++{
++	pb_varint(buf, at, (uint64_t)field << 3 | wire);
++}
++
++static void
++pb_fixed64(uint8_t *buf, uint32_t *at, uint32_t field, uint64_t value)
++{
++	pb_tag(buf, at, field, 1);
++	for (unsigned i = 0; i < 8; i++) {
++		buf[(*at)++] = (uint8_t)(value >> (8 * i));
++	}
++}
++
++static void
++pb_fixed32(uint8_t *buf, uint32_t *at, uint32_t field, uint32_t value)
++{
++	pb_tag(buf, at, field, 5);
++	for (unsigned i = 0; i < 4; i++) {
++		buf[(*at)++] = (uint8_t)(value >> (8 * i));
++	}
++}
++
++static void
++pb_bytes(uint8_t *buf, uint32_t *at, uint32_t field, const void *data, uint32_t length)
++{
++	pb_tag(buf, at, field, 2);
++	pb_varint(buf, at, length);
++	memcpy(buf + *at, data, length);
++	*at += length;
++}
++
++/* SscClientRequest for the SUID sensor: the request's body is an SscSuidRequest for one data type. */
++static uint32_t
++ssc_request(uint8_t *protobuf, const char *type)
++{
++	uint8_t uid[32], config[16], body[80], suid[80];
++	uint32_t at = 0, uid_at = 0, config_at = 0, body_at = 0, suid_at = 0;
++	uint64_t placeholder = 0xababababababababull;
++
++	pb_fixed64(uid, &uid_at, 1, placeholder);
++	pb_fixed64(uid, &uid_at, 2, placeholder);
++	pb_tag(config, &config_at, 1, 0);
++	pb_varint(config, &config_at, 1);               /* processor = APSS */
++	pb_tag(config, &config_at, 2, 0);
++	pb_varint(config, &config_at, 0);               /* suspend_mode = WAKEUP */
++	pb_bytes(suid, &suid_at, 1, type, (uint32_t)strlen(type));
++	pb_tag(suid, &suid_at, 2, 0);
++	pb_varint(suid, &suid_at, 0);                   /* enable_updates = false */
++	pb_tag(suid, &suid_at, 3, 0);
++	pb_varint(suid, &suid_at, 1);                   /* only_default_values = true */
++	pb_bytes(body, &body_at, 2, suid, suid_at);     /* request.msg */
++	pb_bytes(protobuf, &at, 1, uid, uid_at);
++	pb_fixed32(protobuf, &at, 2, 512);              /* SNS_SUID_MSGID_SNS_SUID_REQ */
++	pb_bytes(protobuf, &at, 3, config, config_at);
++	pb_bytes(protobuf, &at, 4, body, body_at);
++	return at;
++}
++
++/* The QMI Control request around a protobuf: header, Data TLV (16-bit length), Report Type TLV. */
++static uint32_t
++qmi_control(uint8_t *qmi, uint32_t transaction, const uint8_t *protobuf, uint32_t length)
++{
++	uint32_t at = 7;
++
++	qmi[0] = 0;                                     /* request */
++	qmi[1] = transaction & 0xff;
++	qmi[2] = transaction >> 8;
++	qmi[3] = SSC_CONTROL & 0xff;
++	qmi[4] = SSC_CONTROL >> 8;
++	qmi[at++] = 0x01;                               /* Data */
++	qmi[at++] = (length + 2) & 0xff;
++	qmi[at++] = (length + 2) >> 8;
++	qmi[at++] = length & 0xff;
++	qmi[at++] = length >> 8;
++	memcpy(qmi + at, protobuf, length);
++	at += length;
++	qmi[at++] = 0x10;                               /* Report Type */
++	qmi[at++] = 1;
++	qmi[at++] = 0;
++	qmi[at++] = 1;                                  /* LARGE */
++	qmi[5] = (at - 7) & 0xff;                       /* the length counts the TLVs only (libqmi's QRTR endpoint) */
++	qmi[6] = (at - 7) >> 8;
++	return at;
++}
++
++static void
++ssc_log_protobuf(const uint8_t *data, uint32_t length)
++{
++	for (uint32_t i = 0; i < length && i < 96; i += 24) {
++		char line[24 * 3 + 1];
++		uint32_t n = length - i < 24 ? length - i : 24;
++		int at = 0;
++
++		for (uint32_t j = 0; j < n; j++) {
++			at += snprintf(line + at, sizeof(line) - (size_t)at, "%s%02x", j ? " " : "", data[i + j]);
++		}
++		printf("adsp: ssc:   %s\n", line);
++	}
++}
++
++static void
++ssc_input(uint32_t from_node, uint32_t from_port, const uint8_t *data, uint32_t length)
++{
++	uint32_t type, transaction, message, at = 7;
++
++	if (length < 7) {
++		printf("adsp: ssc: %u bytes from node %u port %u: too short for QMI\n", length, from_node, from_port);
++		return;
++	}
++	type = data[0];
++	transaction = data[1] | data[2] << 8;
++	message = data[3] | data[4] << 8;
++	if (type == 2 && message == SSC_CONTROL) {
++		uint32_t result = ~0u, error = ~0u, answer = 0;
++		uint64_t client = 0;
++
++		while (at + 3 <= length) {
++			uint32_t tlv = data[at], size = data[at + 1] | data[at + 2] << 8;
++			const uint8_t *value = data + at + 3;
++
++			if (at + 3 + size > length) {
++				break;
++			}
++			if (tlv == 0x02 && size >= 4) {
++				result = value[0] | value[1] << 8;
++				error = value[2] | value[3] << 8;
++			} else if (tlv == 0x10 && size >= 8) {
++				for (unsigned i = 0; i < 8; i++) {
++					client |= (uint64_t)value[i] << (8 * i);
++				}
++			} else if (tlv == 0x11 && size >= 4) {
++				answer = value[0] | value[1] << 8 | value[2] << 16 | value[3] << 24;
++			}
++			at += 3 + size;
++		}
++		ssc_client_low = (uint32_t)client;
++		ssc_client_high = (uint32_t)(client >> 32);
++		ssc_answer = answer;
++		ssc_answered = transaction;
++		printf("adsp: ssc: the service answers request %u: result %u, error %u, client %#llx, answer %#x\n", transaction,
++		    result, error, (unsigned long long)client, answer);
++		return;
++	}
++	if (type == 4 && (message == SSC_REPORT_SMALL || message == SSC_REPORT_LARGE)) {
++		uint64_t client = 0;
++		const uint8_t *protobuf = NULL;
++		uint32_t protobuf_length = 0;
++
++		while (at + 3 <= length) {
++			uint32_t tlv = data[at], size = data[at + 1] | data[at + 2] << 8;
++			const uint8_t *value = data + at + 3;
++
++			if (at + 3 + size > length) {
++				break;
++			}
++			if (tlv == 0x01 && size >= 8) {
++				for (unsigned i = 0; i < 8; i++) {
++					client |= (uint64_t)value[i] << (8 * i);
++				}
++			} else if (tlv == 0x02 && size >= 2) {
++				protobuf_length = value[0] | value[1] << 8;
++				if (protobuf_length > size - 2) {
++					protobuf_length = size - 2;
++				}
++				protobuf = value + 2;
++			}
++			at += 3 + size;
++		}
++		ssc_reports++;
++		printf("adsp: ssc: report %u from the service (client %#llx, %u bytes of protobuf)\n", message,
++		    (unsigned long long)client, protobuf_length);
++		if (protobuf != NULL) {
++			ssc_log_protobuf(protobuf, protobuf_length);
++		}
++		return;
++	}
++	printf("adsp: ssc: QMI type %u, message %#x, %u bytes: not one this knows\n", type, message, length);
++}
++
++static bool
++step_ssc(void)
++{
++	uint8_t protobuf[128], qmi[256];
++	uint32_t node = 0, port = 0, length;
++	uint64_t began;
++
++	if (!glink.channel[CHANNEL_QRTR].open) {
++		return false;
++	}
++	announce("ask the sensor core's SSC service (0x190) over QRTR for the ambient light sensor's UID, as libssc does");
++	if (!hakios_adsp_qrtr_find(SSC_SERVICE, 1, 0, &node, &port)) {
++		printf("adsp: %u: the sensor core has not told of service %#x\n", step, SSC_SERVICE);
++		return true;
++	}
++	if (ssc_port == 0) {
++		ssc_port = hakios_adsp_qrtr_open(ssc_input);
++	}
++	if (ssc_port == 0) {
++		printf("adsp: %u: no QRTR client port for the SSC\n", step);
++		return true;
++	}
++	length = ssc_request(protobuf, "ambient_light");
++	length = qmi_control(qmi, 1, protobuf, length);
++	ssc_answered = 0;
++	if (!hakios_adsp_qrtr_send(ssc_port, node, port, qmi, length)) {
++		printf("adsp: %u: the request did not go\n", step);
++		return true;
++	}
++	printf("adsp: %u: %u bytes of QMI to service %#x at node %u port %u; waiting for the answer\n", step, length, SSC_SERVICE,
++	    node, port);
++	began = now_us();
++	while (ssc_answered == 0 && now_us() - began < 5000000) {
++		sleep_ms(1);
++	}
++	if (ssc_answered == 0) {
++		printf("adsp: %u: no answer after 5 s (the service may still be starting)\n", step);
++	} else {
++		printf("adsp: %u: answered in %llu ms\n", step, (now_us() - began) / 1000);
++	}
++	return true;
++}
++
++/* ---- step 11 (the audio DSP): APR ------------------------------------------------------------------ */
+ 
+ static bool
+ step_apr(void)
+@@ -3441,9 +3699,16 @@ step_apr(void)
+ 
+ /* ---- the steps, and their end ----------------------------------------------------------------------- */
+ 
++/* Step 11 is the audio DSP's APR, or the sensor core's SSC: the board says which DSP this is. */
++static bool
++step_ten(void)
++{
++	return board->sensors_only ? step_ssc() : step_apr();
++}
++
+ static bool (*const steps[STEPS])(void) = {
+ 	step_survey, step_firmware, step_mailbox, step_header, step_image, step_our_item, step_start, step_queues, step_link,
+-	step_qrtr, step_apr,
++	step_qrtr, step_ten,
+ };
+ 
+ static bool keep;                       /* the DSP and the link stay up while the system runs (adsp_keep, adsp=1) */

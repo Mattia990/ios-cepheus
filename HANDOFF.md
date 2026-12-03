@@ -95,7 +95,7 @@ the cause candidate and the next experiment.
   transport (`hakios.adsp.c`) per board and adds a `slpi` entry selected by `slpi=1`:
   PAS 12, SMEM host 3, SMP2P items 430/481, crash reason 424, `/fw/slpi.mdt` +
   `/fw/slpi.b*`, APCS bits 24/26, `lcx.lvl`/`lmx.lvl`, memory `0x97b00000` + 20 MB, and
-  10 steps (QRTR but no APR). Sensors-only runs skip the audio, mic, SLIMbus and
+  11 steps (QRTR and the SSC QMI, no APR). Sensors-only runs skip the audio, mic, SLIMbus and
   battery paths. The SSC protocol is QMI over QRTR, service `0x190`, with protobuf
   payloads; libssc is the reference for message IDs and schemas.
 - **Firmware extracted and staged.** `tools/cepheus-audio-fw-extract.sh` pulls the
@@ -124,11 +124,33 @@ the cause candidate and the next experiment.
 - **Patch 0165 (keep the SSC's proxy votes).** The board entry gains `keep_proxy`; for
   `slpi=1` the `lcx.lvl`/`lmx.lvl` request at level 384 is kept after the DSP asks for
   its own power, as the stock PIL driver does on this phone, instead of given back.
-- **Next.** Build 0165 via the `xnu` workflow and run `slpi=1` for at least 120 s; the
-  DSP must stay up past the old 40 s mark. Then write the SSC QMI client (service
-  `0x190`, libssc's SUID discovery) and feed ALS/accelerometer samples to IOHIDEvent. A
-  fake event source is a useful diagnostic but not a fix. The same SSC bring-up unlocks
-  both features, so do them together.
+- **0165 tested (slpi5, 2026-12-03).** The handover line says "ours is kept", so the
+  change took effect, but the DSP still gave up at 80.914 s -- exactly 40.0 s after its
+  "up" bit at 40.878 -- with the identical `TMR_CLNT_1`/`dog_virtual_user.c` message.
+  The proxy rails are therefore not the cause. The firmware's strings name the real
+  path: `dog_virtual_user.c` has "USER-PD DOG detects stalled initialization, triage
+  with IMAGE OWNER", and the sensor process's registry parser reads
+  `/persist/sensors/registry/config` and `/vendor/etc/sensors/config`; on Android the
+  AP-side `sscrpcd` is what answers those reads and the SSC's registry questions. With
+  no AP client, initialization stalls until the 40 s grace timer expires.
+- **Patch 0166 (SSC QMI client).** Step 11 for the sensor core now opens a QRTR client
+  to service `0x190` (node 9 port 12) and sends a QMI Control request (message `0x20`,
+  Data TLV `0x01` with a 16-bit length and a protobuf `SscClientRequest`, Report Type
+  TLV `0x10` = large). The first request is libssc's SUID discovery: UID
+  `0xabababababababab` in both halves, message 512, data type `ambient_light`,
+  `enable_updates=false`, `only_default_values=true`. The client stays open; Control
+  responses and Report Small/Large indications (`0x21`/`0x22`) are decoded and logged.
+  The QMI header's length field is the TLV length only, not the whole message: over
+  QRTR libqmi sends `qmi_message_get_data` (7-byte service header + TLVs), and
+  `qmi_message_new_from_data` reads it the same way. The 54-byte protobuf makes a
+  70-byte request whose header says 63. (Checked against libqmi before the run.)
+- **Next.** Build 0166 via the `xnu` workflow and run `slpi=1` for at least 120 s
+  (`slpi=1` keeps the DSP up by itself: `last_step = board->steps`, `keep = true`).
+  The DSP must stay up past the old 40 s mark, and the ring should show the Control
+  answer (client ID) and either the SUID report or the sensor core's registry
+  questions. If it still crashes, the next experiment is the FastRPC reverse
+  path: the DSP opens `fastrpcglink-apps-dsp`, and the stock `sscrpcd` serves the
+  registry files over it. A fake event source is a useful diagnostic but not a fix.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
