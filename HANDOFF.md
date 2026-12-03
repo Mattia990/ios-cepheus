@@ -11,9 +11,12 @@ Maps is paused with the map visible on the scanout (details below). The remainin
 user-visible gaps, in the order to attack them. Each item separates what was observed from
 the cause candidate and the next experiment.
 
-**1. Charging (blocks every long test).**
-- **Observation.** `SweetBatteryChargerState=3`, `AppleRawExternalConnected=Yes`, but the
-  pack falls (1056 -> 990 raw, 32% -> 30%) during a pan. `SweetBatteryRawIBATT=385`
+**1. Charging (fixed 2026-12-03; wall charger at 1.5 A).**
+- **Status: fixed.** The cause and both verification runs are below; long runs should use the
+  daily image now in `boot`.
+- **Observation (before the fix).** `SweetBatteryChargerState=3`,
+  `AppleRawExternalConnected=Yes`, but the pack falls (1056 -> 990 raw, 32% -> 30%) during
+  a pan. `SweetBatteryRawIBATT=385`
   converts to about **-188 mA** (negative = out of the pack). The source is weaker than
   the load, so the phone is not charging even though the charger reports a CC state.
 - **Latest baseline (2026-12-03).** 891/3300 (27%), charger state 3,

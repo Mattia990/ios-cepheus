@@ -232,6 +232,13 @@ command buffer (or per frame) and add a real counter before optimizing further.
 The two costs interact: the per-draw `surfaceMean` is also what sets the restore trigger, so
 replace it with a cached classifier first, then measure the restore count and cost.
 
+**Status (2026-12-03).** The per-`IOSurfaceID` cache is implemented in
+`surfaceLooksLikeMap` (16 entries, one-second TTL); a surface whose mean cannot be read is
+not cached. The compositor dump's `K` rows now carry `mr`, the number of map restores issued
+between consecutive commits. The code is committed but not yet built, installed or measured.
+Deferring the restore to one copy per display target at command-buffer end is still open;
+the current code still restores after every map/full/clear pass.
+
 ## Next experiments when Maps resumes
 
 1. Cache the map classification per `IOSurfaceID` and remove the per-draw full-surface
