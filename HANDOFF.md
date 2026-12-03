@@ -85,15 +85,27 @@ the cause candidate and the next experiment.
 - **Observation.** The kernel publishes the fake `AppleARMBacklight` and drives the panel
   DCS `0x51`; the panel brightness path exists. There is **no** ambient-light or
   accelerometer driver in the tree. The live DTB exposes no AP-side ALS/accelerometer
-  nodes, and the kernel does not boot the SSC/SLPI sensor core or talk to `sns`.
+  nodes, and the kernel has no SSC/SLPI sensor client yet (patch 0163 stages the SLPI
+  boot; see below).
 - **Consequence.** iOS has no lux input for auto-brightness and no accelerometer events
   for auto-rotate. The UI can still change brightness through CoreBrightness/manual
   slider; observe whether the level moves with the sensor covered before assuming
   auto-brightness works. Auto-rotate is simply absent.
-- **Next.** Boot SLPI (PAS/GLINK/QRTR already exist for the modem) and enumerate the
-  `sns` services. If the sensor core answers, add an IOHIDEvent ALS/accelerometer client.
-  A fake event source is a useful diagnostic but not a fix. The same SSC bring-up
-  unlocks both features, so do them together.
+- **SLPI bring-up staged (2026-12-03).** Patch 0163 parameterizes the working ADSP
+  transport (`hakios.adsp.c`) per board and adds a `slpi` entry selected by `slpi=1`:
+  PAS 12, SMEM host 3, SMP2P items 430/481, crash reason 424, `/fw/slpi/slpi.mdt` +
+  `slpi.b*`, APCS bits 24/26, `lcx.lvl`/`lmx.lvl`, memory `0x97b00000` + 20 MB, and 10
+  steps (QRTR but no APR). Sensors-only runs skip the audio, mic, SLIMbus and battery
+  paths. The SSC protocol is QMI over QRTR, service `0x190`, with protobuf payloads;
+  libssc is the reference for message IDs and schemas.
+- **Next.** Extract `slpi.mdt`/`slpi.b*` read-only from the phone's modem partition in
+  TWRP with `tools/cepheus-audio-fw-extract.sh` (it now pulls both ADSP and SLPI), push
+  them to `/fw/slpi/` on the iOS root with `tools/cepheus-files.py`, build 0163 via the
+  `xnu` workflow, and boot with `slpi=1` (not `adsp=1`). Confirm the SLPI is up, GLINK
+  links, and QRTR advertises service `0x190`; then write the QMI client (patch 0164) and
+  feed ALS/accelerometer samples to IOHIDEvent. A fake event source is a useful
+  diagnostic but not a fix. The same SSC bring-up unlocks both features, so do them
+  together.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps

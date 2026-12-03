@@ -1,0 +1,362 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -322,9 +322,22 @@
+ 	uint8_t         apcs_glink, apcs_smp2p, apcs_aop;
+ 	const char *    rail[2];                /* the DSP's rails in RPMh's command database (the second may be NULL) */
+ 	uint32_t        rail_level;             /* asked for while it boots */
++	uint8_t         pas_id;                 /* dt: qcom,pas-id */
++	uint16_t        smem_host;              /* dt: qcom,remote-pid of its SMP2P and GLINK */
++	uint16_t        smp2p_ours, smp2p_theirs, crash_reason;
++	uint8_t         steps;                  /* how many steps apply (10 for the sensor-only SLPI: no APR) */
++	bool            sensors_only;
++	const char *    firmware;               /* its image's name in /fw and the prefix of its files */
++	const char *    aop_name;               /* what the always-on processor knows it as */
+ } adsp_boards[] = {
+-	{ "sm7325", 0x80900000UL, 0x00200000u, 0x86700000u, 0x04000000u, 0x80860000u, 0, 0, 0, 0, { "lcx.lvl", "lmx.lvl" }, 384 },
+-	{ "cepheus", 0x86000000UL, 0x00200000u, 0x8be00000u, 0x02200000u, 0, 0x17c0000cu, 8, 10, 0, { "cx.lvl", NULL }, 384 },
++	{ "sm7325", 0x80900000UL, 0x00200000u, 0x86700000u, 0x04000000u, 0x80860000u, 0, 0, 0, 0, { "lcx.lvl", "lmx.lvl" }, 384,
++	  1, 2, 429, 443, 423, 11, false, "adsp", "adsp" },
++	{ "cepheus", 0x86000000UL, 0x00200000u, 0x8be00000u, 0x02200000u, 0, 0x17c0000cu, 8, 10, 0, { "cx.lvl", NULL }, 384,
++	  1, 2, 429, 443, 423, 11, false, "adsp", "adsp" },
++	/* the sensor core: dt: qcom,ssc@5c00000 (PAS 12), qcom,glink/dsps (mbox 24),
++	   qcom,smp2p-dsps (items 481/430, mbox 26), memory pil_slpi_region@97b00000 */
++	{ "slpi", 0x86000000UL, 0x00200000u, 0x97b00000u, 0x01400000u, 0, 0x17c0000cu, 24, 26, 0, { "lcx.lvl", "lmx.lvl" }, 384,
++	  12, 3, 430, 481, 424, 10, true, "slpi", "slpi" },
+ };
+ static const struct adsp_board *board = &adsp_boards[0];
+ 
+@@ -334,7 +347,17 @@
+ 	DTEntry entry;
+ 	void const *prop;
+ 	unsigned int size;
++	uint32_t slpi = 0;
+ 
++	/* slpi=1: the sensor core's board, whatever the phone's device tree says. */
++	if (PE_parse_boot_argn("slpi", &slpi, sizeof(slpi)) && slpi == 1) {
++		for (unsigned i = 0; i < sizeof(adsp_boards) / sizeof(adsp_boards[0]); i++) {
++			if (strcmp(adsp_boards[i].name, "slpi") == 0) {
++				board = &adsp_boards[i];
++				return;
++			}
++		}
++	}
+ 	if (SecureDTLookupEntry(NULL, "/arm-io", &entry) != kSuccess ||
+ 	    SecureDTGetProperty(entry, "device_type", &prop, &size) != kSuccess) {
+ 		return;
+@@ -353,7 +376,7 @@
+ #define SMEM_PHYS               (board->smem_phys)
+ #define SMEM_SIZE               (board->smem_size)
+ #define SMEM_US                 0
+-#define SMEM_ADSP               2               /* dt: qcom,remote-pid of qcom,smp2p-adsp and qcom,glink/adsp */
++#define SMEM_ADSP               (board->smem_host) /* dt: qcom,remote-pid of qcom,smp2p-adsp and qcom,glink/adsp */
+ #define SMEM_GLOBAL             0xfffe
+ #define SMEM_CANARY             0xa5a5
+ 
+@@ -386,9 +409,9 @@
+  * ours -- the Wi-Fi's <617 616> are in the same order; taken the other way round, the DSP made
+  * our item its own and never said "up" --, and qcom,smem-id of qcom,lpass@3700000).
+  */
+-#define ITEM_SMP2P_OURS         429
+-#define ITEM_SMP2P_THEIRS       443
+-#define ITEM_CRASH_REASON       423
++#define ITEM_SMP2P_OURS         (board->smp2p_ours)
++#define ITEM_SMP2P_THEIRS       (board->smp2p_theirs)
++#define ITEM_CRASH_REASON       (board->crash_reason)
+ 
+ static const volatile uint8_t *smem;
+ 
+@@ -510,7 +533,7 @@
+ smem_item(uint32_t item, uint32_t *size)
+ {
+ 	static struct smem_item found[256];
+-	static const uint16_t hosts[2][2] = { { SMEM_US, SMEM_ADSP }, { SMEM_GLOBAL, SMEM_GLOBAL } };
++	const uint16_t hosts[2][2] = { { SMEM_US, SMEM_ADSP }, { SMEM_GLOBAL, SMEM_GLOBAL } };
+ 
+ 	for (unsigned h = 0; h < 2; h++) {
+ 		uint32_t cacheline = 0, partition_size = 0;
+@@ -537,12 +560,12 @@
+ 	char line[320];
+ 
+ 	if (partition == 0 || !smem_peek(partition, &header, sizeof(header))) {
+-		printf("adsp: %u: there is no partition for us and the audio DSP (0 and 2)\n", step);
++		printf("adsp: %u: there is no partition for us and the DSP (0 and %u)\n", step, SMEM_ADSP);
+ 		return;
+ 	}
+ 	count = smem_items(partition, cacheline, found, 256);
+-	printf("adsp: %u: the partition for us and the audio DSP (0 and 2): at %#lx, %#x bytes, of which %#x free; %u items\n", step,
+-	    SMEM_PHYS + partition, size, header.free_cached - header.free_uncached, count);
++	printf("adsp: %u: the partition for us and the DSP (0 and %u): at %#lx, %#x bytes, of which %#x free; %u items\n", step,
++	    SMEM_ADSP, SMEM_PHYS + partition, size, header.free_cached - header.free_uncached, count);
+ 	for (unsigned i = 0; i < count && i < 256;) {
+ 		int at = 0;
+ 
+@@ -871,6 +894,15 @@
+ 	return sent;
+ }
+ 
++static bool
++aop_state(const char *state)
++{
++	char text[64];
++
++	snprintf(text, sizeof(text), "{class: image, res: load_state, name: %s, val: %s}", board->aop_name, state);
++	return mailbox_send(text);
++}
++
+ /* ---- RPMh: the DSP's two rails, asked for while it boots ------------------------------------------------ */
+ 
+ /*
+@@ -1071,6 +1103,7 @@
+ {
+ 	struct smp2p words;
+ 	uint32_t size = 0;
++	char item[96];
+ 
+ 	choose_board();
+ 	printf("adsp: %u: the phone is %s: the shared memory at %#lx, the DSP's memory %#x (%u MB), doorbells %s\n", step,
+@@ -1078,12 +1111,15 @@
+ 	announce("read our partition with the audio DSP in the shared memory, and its items");
+ 	show_partition();
+ 	if (dsp_words(&words)) {
+-		show_words("the DSP's item (443) is there: it has run since the phone was started", &words);
++		snprintf(item, sizeof(item), "the DSP's item (%u) is there: it has run since the phone was started",
++		    ITEM_SMP2P_THEIRS);
++		show_words(item, &words);
+ 	} else {
+-		printf("adsp: %u: the DSP's SMP2P item (443) is not there: it has not run since the phone was started\n", step);
++		printf("adsp: %u: the DSP's SMP2P item (%u) is not there: it has not run since the phone was started\n", step,
++		    ITEM_SMP2P_THEIRS);
+ 	}
+-	printf("adsp: %u: our SMP2P item (429): %s; GLINK's descriptor (478): %s, our queue (479): %s, the DSP's (480): %s\n", step,
+-	    smem_item(ITEM_SMP2P_OURS, &size) ? "there" : "not there", smem_item(478, &size) ? "there" : "NOT THERE",
++	printf("adsp: %u: our SMP2P item (%u): %s; GLINK's descriptor (478): %s, our queue (479): %s, the DSP's (480): %s\n", step,
++	    ITEM_SMP2P_OURS, smem_item(ITEM_SMP2P_OURS, &size) ? "there" : "not there", smem_item(478, &size) ? "there" : "NOT THERE",
+ 	    smem_item(479, &size) ? "there" : "NOT THERE", smem_item(480, &size) ? "there" : "not there (the DSP makes it)");
+ 	show_crash_reason();
+ 	if (board->apcs == 0) {
+@@ -1097,7 +1133,7 @@
+ 
+ #define ADSP_MEMORY             (board->memory)         /* dt: the memory-region of the lpass node (the board table) */
+ #define ADSP_MEMORY_SIZE        (board->memory_size)
+-#define PAS_ADSP                1               /* dt: qcom,pas-id */
++#define PAS_ADSP                (board->pas_id)  /* dt: qcom,pas-id */
+ 
+ 
+ /*
+@@ -1122,7 +1158,7 @@
+ 	snprintf(path, sizeof(path), "/fw/%s", name);
+ 	if (vnode_lookup(path, 0, &vnode, context) != 0) {
+ 		/* this port keeps the DSP's image in /fw/adsp/ (tools/cepheus-files.py put it there) */
+-		snprintf(path, sizeof(path), "/fw/adsp/%s", name);
++		snprintf(path, sizeof(path), "/fw/%s/%s", board->firmware, name);
+ 		if (vnode_lookup(path, 0, &vnode, context) != 0) {
+ 			return NULL;
+ 		}
+@@ -1244,11 +1280,13 @@
+ 	uint64_t size = 0, files = 0;
+ 	uint32_t count, hashes = 0, lowest = ~0u, highest = 0;
+ 	uint8_t first[4] = { 0 };
++	char name[16];
+ 
+-	announce("find the audio DSP's image in the small image or on the root, and check it against its own header");
++	announce("find the DSP's image in the small image or on the root, and check it against its own header");
+ 	image_forget();
+ 	image.segments = 0;
+-	header = image_file("adsp.mdt", &size);
++	snprintf(name, sizeof(name), "%s.mdt", board->firmware);
++	header = image_file(name, &size);
+ 	if (header == NULL) {
+ 		return false;
+ 	}
+@@ -1259,13 +1297,11 @@
+ 	memcpy(first, header, size < sizeof(first) ? size : sizeof(first));
+ 	if (size < 5 || memcmp(header, "\177ELF\1", 5) != 0 || count < 3 || count > MAX_SEGMENTS || 52 + 32 * count > size ||
+ 	    size > PAGE_SIZE) {
+-		printf("adsp: %u: fw/adsp.mdt is not such a header (%02x %02x %02x %02x, %u segments, %llu bytes)\n", step, first[0],
+-		    first[1], first[2], first[3], count, size);
++		printf("adsp: %u: %s is not such a header (%02x %02x %02x %02x, %u segments, %llu bytes)\n", step, name,
++		    first[0], first[1], first[2], first[3], count, size);
+ 		goto fail;
+ 	}
+ 	for (uint32_t i = 0; i < count; i++) {
+-		char name[16];
+-
+ 		memcpy(&segment, header + 52 + 32 * i, sizeof(segment));
+ 		if (MDT_HASH(segment.flags)) {
+ 			hashes = segment.file_size;
+@@ -1286,7 +1322,7 @@
+ 		if (segment.file_size != 0) {
+ 			uint64_t file_size = 0;
+ 
+-			snprintf(name, sizeof(name), "adsp.b%02u", i);
++			snprintf(name, sizeof(name), "%s.b%02u", board->firmware, i);
+ 			image.segment[image.segments].file = image_file(name, &file_size);
+ 			if (image.segment[image.segments].file == NULL) {
+ 				goto fail;
+@@ -1510,7 +1546,7 @@
+ 		doorbells();
+ 	}
+ 	dsp_started = false;
+-	mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
++	aop_state("off");
+ 	if (rails_asked) {
+ 		rails(0);
+ 		rails_asked = false;
+@@ -1869,7 +1905,7 @@
+ 		return false;
+ 	}
+ 	rails_asked = true;
+-	if (!mailbox_send("{class: image, res: load_state, name: adsp, val: on}")) {
++	if (!aop_state("on")) {
+ 		rails(0);
+ 		rails_asked = false;
+ 		lck_mtx_unlock(&dsp_lock);
+@@ -1882,7 +1918,7 @@
+ 	if (result != 0 || answer != 0) {
+ 		printf("adsp: %u: TRUSTZONE DOES NOT START THE AUDIO DSP: the call returns %d, its answer is %#llx\n", step, result,
+ 		    answer);
+-		mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
++		aop_state("off");
+ 		rails(0);
+ 		rails_asked = false;
+ 		lck_mtx_unlock(&dsp_lock);
+@@ -3408,7 +3444,8 @@
+ {
+ 	lck_mtx_lock(&dsp_lock);
+ 	if (dsp_started && done == last_step && keep) {
+-		printf("adsp: THE AUDIO DSP STAYS ON while the system runs%s\n", link_runs ? ", and the link with it" : "");
++		printf("adsp: THE %s DSP STAYS ON while the system runs%s\n", board->sensors_only ? "SENSOR" : "AUDIO",
++		    link_runs ? ", and the link with it" : "");
+ 	} else if (dsp_started) {
+ 		dsp_shutdown("the steps are over");
+ 	}
+@@ -3419,10 +3456,12 @@
+ void
+ hakios_adsp_stop(void)
+ {
+-	battmgr_stop();
+-	hakios_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
+-	hakios_mic_dsp_down();                 /* and what the microphones' path has asked for */
+-	hakios_slim_dsp_down();                /* and the SLIMbus's power (hakios.slim.c) */
++	if (!board->sensors_only) {
++		battmgr_stop();
++		hakios_sound_dsp_down();       /* the amplifiers, the stream and the port first, while the DSP still listens */
++		hakios_mic_dsp_down();         /* and what the microphones' path has asked for */
++		hakios_slim_dsp_down();        /* and the SLIMbus's power (hakios.slim.c) */
++	}
+ 	lck_mtx_lock(&dsp_lock);
+ 	if (dsp_started) {
+ 		unsigned services = 0;
+@@ -3434,9 +3473,16 @@
+ 		}
+ 		down = dsp_shutdown("the run is about to end");
+ 		/* (said again at the end: a long run's log keeps its beginning and its end, and the middle may be gone) */
+-		tell("adsp: the audio DSP is off: it had been up%s (node %u, %u services; audio services %s), it %s, and TrustZone %s\n",
+-		    node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : "NOT UP", stopped_by_its_word ?
+-		    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
++		if (board->sensors_only) {
++			tell("adsp: the sensor DSP is off: it had been up%s (node %u, %u services), it %s, and TrustZone %s\n",
++			    node ? " and linked" : ", NOT LINKED", node, services, stopped_by_its_word ?
++			    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
++		} else {
++			tell("adsp: the audio DSP is off: it had been up%s (node %u, %u services; audio services %s), it %s, and "
++			    "TrustZone %s\n", node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : "NOT UP",
++			    stopped_by_its_word ? "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" :
++			    "DID NOT SHUT IT DOWN");
++		}
+ 	}
+ 	lck_mtx_unlock(&dsp_lock);
+ }
+@@ -3445,7 +3491,9 @@
+ void
+ hakios_adsp_quiesce(void)
+ {
+-	hakios_sound_quiesce();                /* the amplifiers off, whatever the DSP's state */
++	if (!board->sensors_only) {
++		hakios_sound_quiesce();        /* the amplifiers off, whatever the DSP's state */
++	}
+ 	if (!dsp_started) {
+ 		return;
+ 	}
+@@ -3487,16 +3535,22 @@
+ 	for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
+ 		services += qrtr_servers[i].there;
+ 	}
+-	if (step == STEPS && dsp_started) {
+-		tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it (the "
+-		    "root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
+-		hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, hakios.sound.c) */
+-		hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, hakios.mic.c) */
+-		hakios_slim_dsp_up();          /* (boot-arg slim=N: the SLIMbus and the codec behind it, hakios.slim.c) */
+-		battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
++	if (step == board->steps && dsp_started) {
++		if (board->sensors_only) {
++			tell("adsp: THE SENSOR DSP IS UP AND LINKED, %llu ms after the kernel began on it (the root's waited for "
++			    "included): node %u, %u services; it stays on\n", (now_us() - began) / 1000, qrtr_peer, services);
++		} else {
++			tell("adsp: THE AUDIO DSP IS UP AND LINKED, its audio services up (APR), %llu ms after the kernel began on it "
++			    "(the root's waited for included): node %u, %u services; it stays on\n", (now_us() - began) / 1000,
++			    qrtr_peer, services);
++			hakios_sound_dsp_up();         /* (boot-arg sound=N: the speakers' path, hakios.sound.c) */
++			hakios_mic_dsp_up();           /* (boot-arg mic=N: the microphones' path, hakios.mic.c) */
++			hakios_slim_dsp_up();          /* (boot-arg slim=N: the SLIMbus and the codec behind it, hakios.slim.c) */
++			battmgr_start();                /* (how the battery is, from the DSP; battmgr=0: not asked) */
++		}
+ 	} else {
+-		tell("adsp: THE AUDIO DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n", step + 1,
+-		    last_write);
++		tell("adsp: THE %s DSP DID NOT COME UP: step %u failed (%s); see the kernel's own log for the steps\n",
++		    board->sensors_only ? "SENSOR" : "AUDIO", step + 1, last_write);
+ 	}
+ 	thread_terminate(current_thread());
+ }
+@@ -3505,36 +3559,38 @@
+ void
+ hakios_adsp_init(void)
+ {
+-	uint32_t on = 0;
++	uint32_t on = 0, slpi = 0;
++	bool sensors = PE_parse_boot_argn("slpi", &slpi, sizeof(slpi)) && slpi == 1;
+ 	thread_t thread;
+ 
+ 	PE_parse_boot_argn("adsp_step", &last_step, sizeof(last_step));
+-	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
++	if (last_step == 0 && !sensors && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
+ 		return;
+ 	}
+ 	choose_board();
+ 	if (pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
+-		printf("adsp: adsp=1 and adsp_step=N are for the phone's audio DSP, and this is not the phone\n");
++		printf("adsp: adsp=1, slpi=1 and adsp_step=N are for the phone's DSPs, and this is not the phone\n");
+ 		return;
+ 	}
+ 	if (last_step == 0) {
+ 		/* all of it, on a thread of its own, and left up */
+-		last_step = STEPS;
++		last_step = board->steps;
+ 		keep = true;
+-		quiet = true;
++		quiet = !board->sensors_only;
+ 		pause_ms = 0;
+-		listen_seconds = 1;
++		listen_seconds = board->sensors_only ? 5 : 1;
+ 		new_from = STEPS + 1;
+ 		if (kernel_thread_start(whole_thread, NULL, &thread) != KERN_SUCCESS) {
+-			printf("adsp: no thread: the audio DSP is not brought up\n");
++			printf("adsp: no thread: the %s DSP is not brought up\n", board->sensors_only ? "sensor" : "audio");
+ 			return;
+ 		}
+ 		thread_deallocate(thread);
+-		tell("adsp: the audio DSP is being brought up beside the system's start (adsp=1)\n");
++		tell("adsp: the %s DSP is being brought up beside the system's start (%s=1)\n",
++		    board->sensors_only ? "sensor" : "audio", board->sensors_only ? "slpi" : "adsp");
+ 		return;
+ 	}
+-	if (last_step > STEPS) {
+-		last_step = STEPS;
++	if (last_step > board->steps) {
++		last_step = board->steps;
+ 	}
+ 	keep = option("adsp_keep");
+ 	new_from = last_step;

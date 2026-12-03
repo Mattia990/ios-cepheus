@@ -544,6 +544,14 @@ Of the ~81 original ios-sweet kernel patches:
   programs the EE0 SPMI write channel: 1.5 A, 3 A, 500 mA, or APSD-selected
   ICL; it also clears USBIN suspend and charger inhibit and sets
   `CHARGING_ENABLE_CMD`. `sweet_spmi_write()` refuses APIDs not owned by EE0.
+- 0163 SLPI: `hakios.adsp.c` takes its PAS id, SMEM host, SMP2P items, crash
+  reason, firmware prefix, AOP image name, APCS doorbell bits, rails and step
+  count from a board entry. A third entry is the sensor core (`slpi=1`): PAS
+  12, SMEM host 3, items 430/481/424, `/fw/slpi/slpi.mdt` + `slpi.b*`, APCS
+  bits 24/26, `lcx.lvl`/`lmx.lvl`, memory `0x97b00000` + 20 MB, 10 steps (QRTR
+  but no APR). Sensors-only runs skip the audio, mic, SLIMbus and battery
+  bring-up/teardown. Not built yet; the firmware must come from the phone's
+  modem partition (`tools/cepheus-audio-fw-extract.sh`).
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the
