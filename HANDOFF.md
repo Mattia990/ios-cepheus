@@ -27,16 +27,34 @@ the cause candidate and the next experiment.
   (typically USB SDP 500 mA or less), so a wall charger is treated like a PC port. Patch
   0149's header says this explicitly: "No interrupt clear, peripheral enable, charger
   config, or PMIC writes."
-- **Patch 0162 (ready, not yet built).** Readback of APSD status/result, ICL, ICL
-  options/override, charging enable, `CHGR_CFG2`, FCC, FV, AICL status, TYPEC sink and
-  USBIN suspend, published as `SweetBatteryRaw*`. `cepheuscharger=1|2|3|9` (default
+- **Patch 0162 built and proved (2026-12-03).** Readback of APSD status/result, ICL,
+  ICL options/override, charging enable, `CHGR_CFG2`, FCC, FV, AICL status, TYPEC sink
+  and USBIN suspend, published as `SweetBatteryRaw*`. `cepheuscharger=1|2|3|9` (default
   off) programs ICL 1.5 A / 3 A / 500 mA / APSD-selected, clears USBIN suspend and
   charger inhibit, and sets `CHARGING_ENABLE_CMD`. The write path uses the EE0 SPMI
   channel and refuses APIDs not owned by EE0.
-- **Next.** Build 0162 in the `xnu` workflow, boot with `cepheuscharger=0`, and read the
-  `SweetBatteryRaw*` properties/log. If the owner is 0, boot the same kernel with
-  `cepheuscharger=1` (1.5 A) and check that `SweetBatteryRawIBATT` turns positive and
-  `IsCharging=Yes`. Test `=2` (3 A) only if APSD and the charger/cable support it.
+- **Cause confirmed.** On the Mac's USB-C port the read-only boot reported
+  `RawICL=10`, `RawICLMax=10`, `RawAICLICL=10` (**500 mA**) while APSD said CDP
+  (`RawAPSDResult=4`) and charging was enabled/not inhibited (`RawChgEnable=1`,
+  `RawChgrCfg2=0x2c`, `RawUSBINSuspend=0`). Net pack current was negative
+  (`RawIBATT=196`, about -96 mA). `cepheuscharger=1` programmed `ICL=30` (1.5 A);
+  AICL settled at `RawAICLICL=29`, `RawIBATT=63946` (**+776 mA**), `IsCharging=Yes`,
+  charger state 4 (taper). The bootloader's 500 mA limit was the only defect.
+- **Wall charger verified (2026-12-03).** Cold boot with
+  `work/boot/runs/smb5-wall-cold.img` flashed to `boot` (SHA-256
+  `9e512183461157c167e5379b955f7559b7f3564c4df236358f38eb5c8f98c3c7`,
+  `cepheuscharger=1`, 1800 s). The phone booted on battery; plugging the wall charger
+  afterwards triggered the external-power transition: APSD detected **DCP**
+  (`RawAPSDResult=8`), ICL went 10 -> **30** (1.5 A), AICL settled at 30, and
+  `RawIBATT` went from 445 (about -217 mA) to 64485 (**+513 mA**); `IsCharging=Yes`,
+  charger state 4, 4405 mV, 3135/3300. `cepheuscharger=1` forces 1.5 A even on an SDP
+  port; use `cepheuscharger=9` (APSD-selected: DCP/CDP 1.5 A, FLOAT 1 A, SDP 500 mA)
+  in a daily image. Test `=2` (3 A) only if the charger/cable support it.
+- **Boot partition.** The daily image
+  `work/boot/runs/smb5-daily.img` (SHA-256
+  `7966ca950bd8a45db930be3474cc6f40ad1b7ce7fcd13dec9aab3421b62cd633`,
+  `cepheuscharger=9`, 86400 s) is flashed in `boot`; the stock restore is
+  `downloads/cepheus/boot.img`.
 - **Also check.** The percentage is the FG MSOC, which may be calibrated for a different
   pack; compare with Android/TWRP at the same time. If the pack is genuinely worn, a
   known-good battery is the reference.
@@ -97,6 +115,27 @@ the cause candidate and the next experiment.
 pack; performance second because it is userland-only and affects the whole UI; sensors
 third because auto-brightness and rotation share the SSC bring-up; GPS fourth; camera and
 flash last.
+
+### Charging: wall charger now charges at 1.5 A (2026-12-03)
+
+- **Cause.** The read-only SMB5 backend never raised the bootloader's input-current
+  limit. Read-only boot on the Mac's USB-C CDP port: APSD 4, `RawICL=10` (500 mA),
+  `RawIBATT` about -96 mA, `IsCharging=No`, while `RawChgEnable=1` and
+  `RawChgrCfg2=0x2c` (not inhibited). `cepheuscharger=1` set ICL to 30 (1.5 A); AICL
+  settled at 29 and `RawIBATT` became +776 mA, `IsCharging=Yes`.
+- **Wall charger.** Flashed `work/boot/runs/smb5-wall-cold.img` (SHA-256
+  `9e512183461157c167e5379b955f7559b7f3564c4df236358f38eb5c8f98c3c7`,
+  `cepheuscharger=1`, 1800 s) to `boot`, cold-booted on battery, joined Wi-Fi
+  manually, then plugged the wall charger. The plug-in transition ran the program on
+  the next poll: APSD 8 (**DCP**), ICL 10 -> **30**, AICL 30, `RawIBATT` 445 -> 64485
+  (**-217 -> +513 mA**), `IsCharging=Yes`, charger state 4. Wall charging is fixed at
+  1.5 A; `cepheuscharger=9` is the APSD-selected variant for a daily image.
+- **State.** The daily image is now flashed in `boot`:
+  `work/boot/runs/smb5-daily.img` (SHA-256
+  `7966ca950bd8a45db930be3474cc6f40ad1b7ce7fcd13dec9aab3421b62cd633`,
+  `cepheuscharger=9`, 86400 s). The stock restore is
+  `downloads/cepheus/boot.img`. The 1800 s test image was replaced, so the phone no
+  longer reboots to fastboot after 30 minutes.
 
 ### Maps: selective-restore build installed; cold-boot pan passed (2026-12-03)
 
