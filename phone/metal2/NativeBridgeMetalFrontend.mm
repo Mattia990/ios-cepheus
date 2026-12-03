@@ -847,6 +847,9 @@ static NBTexture *gCompositorPassTexture1;
 static NBTexture *gCompositorMapTexture;
 static uint32_t gCompositorPassTarget1;
 static BOOL gCompositorPassMapDraw;
+// Set when a pass uses a scissor that covers the whole map area; only those passes can wipe the
+// map after the map draw, so only those get a restore. Card-only and status-bar-only passes do not.
+static BOOL gCompositorPassFull;
 static NmbBuffer *gCompositorPassProbeBuffer;
 static NmbBuffer *gCompositorPassProbeBuffer1;
 static std::atomic<uint64_t> gCompositorPassProbes;
@@ -944,6 +947,13 @@ static bool compositorMapBlit(void) {
  if(enabled<0){const char *value=getenv("SWEETMTL_MAPBLIT");enabled=!(value && *value && *value=='0');}
  return enabled!=0;
 }
+static bool compositorMapRestoreAll(void) {
+ static int enabled=-1;
+ // The default restores only after passes that can redraw the map area. MAPRESTORE=all restores
+ // after every display pass, which is the per-pass behavior the first working build used.
+ if(enabled<0){const char *value=getenv("SWEETMTL_MAPRESTORE");enabled=value && !strcmp(value,"all");}
+ return enabled!=0;
+}
 // Called at the end of the pass that held the map draw. The pass target is an IOSurface-backed
 // 1125x2436 texture (target 124/125 in the journal), so a blit can read it after the draw and a
 // second blit can put the bound map texture back into it. Both are ordered inside the frame that
@@ -1034,10 +1044,11 @@ static void issueCompositorPassProbe(NBCommandBuffer *commandBuffer) {
   }
  }];
 }
-// Re-apply the last map texture to a display target after any compositor pass. The map pass is
-// followed by the card pass on the same surface, and that pass can clear the target; a copy that
-// only runs at the end of the map pass is wiped. Copy rows 132..1460: the status bar owns 0..131
-// and the card's scissor top is 1461, so neither overlay is covered.
+// Re-apply the last map texture after the passes that can redraw the map area. The map pass can be
+// followed by a pass that redraws the full map area before drawing the card; a copy that only runs
+// at the end of the map pass is wiped. Restore after the map pass or any pass that set a full-area
+// scissor, and never after a card-only or status-bar-only pass. Rows 0..131 are never copied, so the
+// status bar overlay is always preserved; the copy stops at 1461 so the card is preserved.
 static void issueCompositorMapRestore(NBCommandBuffer *commandBuffer) {
  if(!compositorMapBlit())return;
  if(!commandBuffer.handle || commandBuffer.failedLocally)return;
@@ -1067,9 +1078,9 @@ static void issueCompositorMapRestore(NBCommandBuffer *commandBuffer) {
  const uint64_t n=gCompositorMapRestores++;
  if(n<24) {
   const uint32_t sourceID=IOSurfaceGetID(source);
-  NBLOG(@"native-metal: maprestore %s texture %u -> target %u %llux%llu load %lu store %lu clear %.3f %.3f %.3f %.3f",
+  NBLOG(@"native-metal: maprestore %s texture %u -> target %u %llux%llu top %llu load %lu store %lu clear %.3f %.3f %.3f %.3f",
         ok?"copied":"refused",sourceID,gCompositorPassTarget,
-        (unsigned long long)width,(unsigned long long)copyHeight,
+        (unsigned long long)width,(unsigned long long)copyHeight,(unsigned long long)mapTop,
         (unsigned long)gCompositorPassLoad,(unsigned long)gCompositorPassStore,
         gCompositorPassClear[0],gCompositorPassClear[1],gCompositorPassClear[2],gCompositorPassClear[3]);
  }
@@ -1090,13 +1101,19 @@ static void issueCompositorMapRestore(NBCommandBuffer *commandBuffer) {
   gMapReadbackPending=NO;
   issueCompositorMapReadback(_commandBuffer);
  }
+ const bool mapPass=self.compositor && gCompositorPassMapDraw;
  if(self.compositor && gCompositorPassMapDraw) {
   gCompositorPassMapDraw=NO;
   issueCompositorPassProbe(_commandBuffer);
  }
- // Run for every pass into a display surface, not only the pass that held the map draw: the
- // card pass follows and can clear the target, so the map must be re-applied after it too.
- if(self.compositor) issueCompositorMapRestore(_commandBuffer);
+ // Restore after the map pass and after any pass that set a full-area scissor: those are the
+ // passes that can redraw the map area. Card-only and status-bar-only passes are skipped, so
+ // their content is not replaced by the map texture.
+ const bool fullPass=self.compositor && gCompositorPassFull;
+ const bool clearPass=self.compositor && gCompositorPassLoad==2;
+ if(mapPass || fullPass || clearPass || (self.compositor && compositorMapRestoreAll()))
+  issueCompositorMapRestore(_commandBuffer);
+ if(self.compositor) gCompositorPassFull=NO;
 }
 - (void)insertDebugSignpost:(NSString *)s {(void)s;}
 - (void)pushDebugGroup:(NSString *)s {(void)s;}
@@ -1617,7 +1634,10 @@ static void logCompositorTrace(const char *kind,unsigned long count,long baseVer
  const uint64_t values[4]={r.x,r.y,r.width,r.height};
  if(self.resolves && gScissorProbes++<3)
   NBLOG(@"native-metal: resolve pass scissor %llu,%llu %llux%llu",(unsigned long long)r.x,(unsigned long long)r.y,(unsigned long long)r.width,(unsigned long long)r.height);
- if(self.compositor) gCompositorLastScissor=r;
+ if(self.compositor) {
+  gCompositorLastScissor=r;
+  if(r.x==0 && r.y==0 && r.width>=1125 && r.height>=1461)gCompositorPassFull=YES;
+ }
  if(self.compositor && compositorLogging() && gCompositorMapsImported.load() && gCompositorScissorLogs++<16)
   NBLOG(@"native-metal: compositor scissor %llu,%llu %llux%llu",(unsigned long long)r.x,(unsigned long long)r.y,(unsigned long long)r.width,(unsigned long long)r.height);
  [self check:nmb_render_set_scissor(self.handle,values) what:"setScissorRect"];
@@ -1930,6 +1950,7 @@ static void scheduled(void *context);
   gCompositorPassTexture1=([passTarget1 isKindOfClass:[NBTexture class]] && [(NBTexture *)passTarget1 surface])?
     (NBTexture *)passTarget1:nil;
   gCompositorPassMapDraw=NO;
+  gCompositorPassFull=NO;
   gCompositorPassClear[0]=d.colorAttachments[0].clearColor.red;
   gCompositorPassClear[1]=d.colorAttachments[0].clearColor.green;
   gCompositorPassClear[2]=d.colorAttachments[0].clearColor.blue;

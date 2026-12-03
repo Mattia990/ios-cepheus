@@ -1,9 +1,63 @@
 # Handoff: iOS on Xiaomi Mi 9 (cepheus)
 
-Last updated **2026-11-30** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
+Last updated **2026-12-03** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
 (hardware facts, test loop, bootloader rules).
 
 ## Start here (next session)
+
+### Maps: the restore is still required; SHEETFIX and ONLYMAP do not fix scanout (2026-12-03)
+
+- **A/B without the restore.** Env `SWEETMTL_PRESENT=transaction`, `MAPBLIT=0`,
+  `MAPKEEP=0`, `PASSDIAG=1`: 3 compositor imports, 8 passes, 0 `maprestore`, 70
+  `maps draw`. `passdiag target 31 status 4 mean 31.8 60.7 127.1 ... center 28 61 143`
+  is the blue map, but the display probe of the same surface read `D display 1 id 31
+  mean 0.4 0.4 0.4 center 0,0,0 upper 2,2,2` first and `mean 29.9 23.7 21.3 center
+  56,43,37 upper 0,0,0` later. The same IOSurface is blue at passdiag and dark at
+  display time, so the map draw reaches the pass target but not the scanout.
+  Transaction present alone does not fix it; the restore is still required.
+- **SHEETFIX=10 did not fix scanout.** With `MAPBLIT=0`, `SHEETFIX=10`, `TREE=12`:
+  the timer hid 5 cover leaves (`375x734` at y=44 and the `1125x2436` covers), but
+  the display probes of `id 59/60` never showed the map (first `mean 38.1/38.6`,
+  later `mean 31.9 24.3 21.5 center 0,0,0 upper 0,0,0`). `passdiag target 60` was
+  blue. Hiding app-side covers is not enough.
+- **SHEETFIX=12 did not fix scanout either.** `=12` also hid the map overlay leaves
+  (`MKAnnotationContainerView`, `MUPassthroughView`; tick 0 `hidden 1 overlay 2`),
+  but the display probes of `id 88/89` never showed the map (first `mean 0.0`, later
+  `mean 31.9 24.3 21.5 center 0,0,0 upper 0,0,0`) with `passdiag target 89` blue.
+  It also removes map labels/pins, so it is diagnostic only; do not ship it as a
+  normal env.
+- **ONLYMAP was confounded.** With `COMPOSITOR_ONLYMAP=1`, `MAPBLIT=0`, the pass is
+  forced to clear and only draws binding a red-mean>80 texture are encoded.
+  `passdiag target 116` was blue, but all four registered display surfaces
+  (`116/117/124/127`) read `mean 0.0` at telemetry (`hash 2b4c142d`). A forced-clear
+  pass whose map draw is skipped produces the same zeroes, so this run does not
+  prove where the map is lost. Do not use ONLYMAP in a normal run.
+- **Restore pass selection changed (untested on device).** `issueCompositorMapRestore`
+  now runs at the end of the map pass, or of any pass that set a full-area scissor
+  (`0,0 >=1125x1461`), or that clears the target; card-only and status-bar-only
+  passes are skipped. It still copies rows 132..1460 only, so the status bar
+  (0..131) and the card (1461+) are never touched. `SWEETMTL_MAPRESTORE=all` restores
+  after every display pass (the per-pass behavior of `e16008a1`); the default is the
+  selective behavior. `SWEETMTL_MAPBLIT=0` still disables the restore.
+- **Why.** The tested log (`/tmp/mtl2-wait-nomapkeep.log`) shows a full-screen solid
+  draw (`tex 0,0,0,0`, `scissor 0,0 1125x2436`) after the map pass, then the card
+  draw; the old code restored after every pass, so the last restore covered that
+  wipe. The selective rule keeps a restore after the full-area pass but not after
+  the status bar or card pass, so their content is no longer replaced by the map
+  texture. This is a guess about the wipe; the build tests it.
+- **Next build.** `userland` now includes `9f85153` (restore default-on), `a6ea06d`
+  (transaction present default) and the pass-selection change on top. Install,
+  restart `backboardd`, and run a normal env (no `PRESENT`, `MAPBLIT`, `MAPKEEP` or
+  `MAPRESTORE`). Check the `D`/`G` probes, the card at y=487, and a pan/zoom. If the
+  map is black, re-run with `SWEETMTL_MAPRESTORE=all`; if that restores it, the
+  selective rule missed the wiping pass. If the bars are still black with `=all`,
+  the cause is not the restore.
+- **Phone.** Maps killed, no Maps process; `/var/local/mtl2-env` is now the 193-byte
+  normal env `4e7d3e56...` (LAYERS/SNAP/COMPOSITOR/KILLGEOM/INTROSPECT/CLEARBG/DESTFIX
+  only; no `PRESENT`, `MAPKEEP`, `DUMP_*`, `MAPDIAG` or `MAPREADBACK`); `backboardd`
+  restarted; `/var/local/mtl2.log` has only the startup lines and all display raws are
+  0 bytes. Battery was not checked this boot; external power was connected at 25%
+  (825/3300) on 2026-11-30.
 
 ### Maps: per-pass map restore survives the card pass (2026-11-30)
 
