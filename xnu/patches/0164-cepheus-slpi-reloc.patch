@@ -1,0 +1,51 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -1309,13 +1309,12 @@
+ 		if (segment.type != 1 || MDT_HASH(segment.flags) || segment.memory_size == 0) {
+ 			continue;
+ 		}
+-		if (segment.paddr < ADSP_MEMORY || segment.file_size > segment.memory_size ||
+-		    (uint64_t)segment.paddr + segment.memory_size > (uint64_t)ADSP_MEMORY + ADSP_MEMORY_SIZE) {
+-			printf("adsp: %u: segment %u (%#x, %#x bytes) is not within the DSP's memory\n", step, i, segment.paddr,
+-			    segment.memory_size);
++		if (segment.file_size > segment.memory_size) {
++			printf("adsp: %u: segment %u's file (%#x bytes) is longer than its memory (%#x bytes)\n", step, i,
++			    segment.file_size, segment.memory_size);
+ 			goto fail;
+ 		}
+-		image.segment[image.segments].at = segment.paddr - ADSP_MEMORY;
++		image.segment[image.segments].at = segment.paddr;
+ 		image.segment[image.segments].file_size = segment.file_size;
+ 		image.segment[image.segments].memory_size = segment.memory_size;
+ 		image.segment[image.segments].file = NULL;
+@@ -1340,17 +1339,23 @@
+ 		highest = segment.paddr + segment.memory_size > highest ? segment.paddr + segment.memory_size : highest;
+ 		image.segments++;
+ 	}
+-	if (image.segments == 0 || lowest != ADSP_MEMORY || 52 + 32 * count + (uint64_t)hashes != size) {
+-		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x; the header file has %llu bytes, "
+-		    "the header %u and the hashes %u\n", step, image.segments, lowest, size, 52 + 32 * count, hashes);
++	if (image.segments == 0 || highest - lowest > ADSP_MEMORY_SIZE ||
++	    52 + 32 * count + (uint64_t)hashes != size) {
++		printf("adsp: %u: not what TrustZone takes: %u segments to load, the lowest at %#x and the highest at %#x; the "
++		    "header file has %llu bytes, the header %u and the hashes %u\n", step, image.segments, lowest, highest, size,
++		    52 + 32 * count, hashes);
+ 		goto fail;
+ 	}
++	for (unsigned s = 0; s < image.segments; s++) {
++		image.segment[s].at -= lowest;
++	}
+ 	image.header = header;
+ 	image.header_size = size;
+-	image.size = ((highest + 0xfff) & ~0xfffu) - ADSP_MEMORY;
++	image.size = ((highest + 0xfff) & ~0xfffu) - lowest;
+ 	printf("adsp: %u: the image is whole (%s): a header of %llu bytes (%u of hashes), %u segments, %llu bytes of files, %#x "
+-	    "bytes of the DSP's %#x from %#x\n", step, from_root ? "from /fw on the root" : "from the small image", size, hashes,
+-	    image.segments, files, image.size, ADSP_MEMORY_SIZE, ADSP_MEMORY);
++	    "bytes of the DSP's %#x from %#x (its own base %#x)\n", step,
++	    from_root ? "from /fw on the root" : "from the small image", size, hashes, image.segments, files, image.size,
++	    ADSP_MEMORY_SIZE, ADSP_MEMORY, lowest);
+ 	return true;
+ fail:
+ 	image_forget();

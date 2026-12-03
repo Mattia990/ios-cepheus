@@ -91,21 +91,30 @@ the cause candidate and the next experiment.
   for auto-rotate. The UI can still change brightness through CoreBrightness/manual
   slider; observe whether the level moves with the sensor covered before assuming
   auto-brightness works. Auto-rotate is simply absent.
-- **SLPI bring-up staged (2026-12-03).** Patch 0163 parameterizes the working ADSP
+- **SLPI bring-up (2026-12-03).** Patch 0163 parameterizes the working ADSP
   transport (`hakios.adsp.c`) per board and adds a `slpi` entry selected by `slpi=1`:
-  PAS 12, SMEM host 3, SMP2P items 430/481, crash reason 424, `/fw/slpi/slpi.mdt` +
-  `slpi.b*`, APCS bits 24/26, `lcx.lvl`/`lmx.lvl`, memory `0x97b00000` + 20 MB, and 10
-  steps (QRTR but no APR). Sensors-only runs skip the audio, mic, SLIMbus and battery
-  paths. The SSC protocol is QMI over QRTR, service `0x190`, with protobuf payloads;
-  libssc is the reference for message IDs and schemas.
-- **Next.** Extract `slpi.mdt`/`slpi.b*` read-only from the phone's modem partition in
-  TWRP with `tools/cepheus-audio-fw-extract.sh` (it now pulls both ADSP and SLPI), push
-  them to `/fw/slpi/` on the iOS root with `tools/cepheus-files.py`, build 0163 via the
-  `xnu` workflow, and boot with `slpi=1` (not `adsp=1`). Confirm the SLPI is up, GLINK
-  links, and QRTR advertises service `0x190`; then write the QMI client (patch 0164) and
-  feed ALS/accelerometer samples to IOHIDEvent. A fake event source is a useful
-  diagnostic but not a fix. The same SSC bring-up unlocks both features, so do them
-  together.
+  PAS 12, SMEM host 3, SMP2P items 430/481, crash reason 424, `/fw/slpi.mdt` +
+  `/fw/slpi.b*`, APCS bits 24/26, `lcx.lvl`/`lmx.lvl`, memory `0x97b00000` + 20 MB, and
+  10 steps (QRTR but no APR). Sensors-only runs skip the audio, mic, SLIMbus and
+  battery paths. The SSC protocol is QMI over QRTR, service `0x190`, with protobuf
+  payloads; libssc is the reference for message IDs and schemas.
+- **Firmware extracted and staged.** `tools/cepheus-audio-fw-extract.sh` pulls the
+  read-only modem image in TWRP; cepheus ships `slpi_cp.mdt` + `slpi_cp.b00`..`b20`
+  (there is no `slpi.mdt`). All 22 files are in `/fw` and SHA-256 verified. The stock
+  ELF's lowest paddr is `0x97300000`, 8 MB below the PAS region base `0x97b00000`; the
+  stock loader relocates segments by the image's own base.
+- **Patch 0164 (relocation).** `hakios.adsp.c` now loads the stock image by subtracting
+  the image's lowest paddr from each segment and sizing the PAS region by the span, so
+  no firmware edit is needed. A shifted header (paddr + `0x800000`) cannot pass
+  authentication: MDT hash entry 0 is the SHA-384 of the stock ELF header and program
+  headers, so changing the paddr fields breaks the signed hash table. The `slpi3` run
+  confirmed it: step 2 accepts the shifted image, but TrustZone rejects the header at
+  step 4 (`SCM 0x42000201` returns `-3145797`).
+- **Next.** Build 0164 via the `xnu` workflow and boot `slpi=1` with the stock
+  `/fw/slpi.mdt` + b files. Confirm the SLPI is up, GLINK links, and QRTR advertises
+  service `0x190`; then write the QMI client (patch 0165) and feed ALS/accelerometer
+  samples to IOHIDEvent. A fake event source is a useful diagnostic but not a fix. The
+  same SSC bring-up unlocks both features, so do them together.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
