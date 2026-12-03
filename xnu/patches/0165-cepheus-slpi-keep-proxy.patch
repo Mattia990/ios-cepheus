@@ -1,0 +1,53 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index ea58703..5b5764c 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -72,7 +72,8 @@
+  *
+  * Nothing here writes a clock or changes a pin. One request goes to RPMh, as Linux makes it: the
+  * DSP's two rails, LCX and LMX, at level 384 while it boots, given back when it says it has asked
+- * for its own (see rails()).
++ * for its own (see rails()). The sensor core is the exception its device tree makes: qcom,ssc has
++ * qcom,keep-proxy-regs-on, so its rails stay ours after the handover too.
+  *
+  * The Xiaomi Mi 9 (cepheus, SM8150) too: the board table (below, "which phone") has what differs. On that phone
+  * (2026-11-04, logs/152106-run.log, adsp_step=11): every step works -- TrustZone takes the signature and the place, the
+@@ -327,17 +328,19 @@ static const struct adsp_board {
+ 	uint16_t        smp2p_ours, smp2p_theirs, crash_reason;
+ 	uint8_t         steps;                  /* how many steps apply (10 for the sensor-only SLPI: no APR) */
+ 	bool            sensors_only;
++	bool            keep_proxy;             /* its rails stay ours after the handover (dt: qcom,keep-proxy-regs-on) */
+ 	const char *    firmware;               /* its image's name in /fw and the prefix of its files */
+ 	const char *    aop_name;               /* what the always-on processor knows it as */
+ } adsp_boards[] = {
+ 	{ "sm7325", 0x80900000UL, 0x00200000u, 0x86700000u, 0x04000000u, 0x80860000u, 0, 0, 0, 0, { "lcx.lvl", "lmx.lvl" }, 384,
+-	  1, 2, 429, 443, 423, 11, false, "adsp", "adsp" },
++	  1, 2, 429, 443, 423, 11, false, false, "adsp", "adsp" },
+ 	{ "cepheus", 0x86000000UL, 0x00200000u, 0x8be00000u, 0x02200000u, 0, 0x17c0000cu, 8, 10, 0, { "cx.lvl", NULL }, 384,
+-	  1, 2, 429, 443, 423, 11, false, "adsp", "adsp" },
++	  1, 2, 429, 443, 423, 11, false, false, "adsp", "adsp" },
+ 	/* the sensor core: dt: qcom,ssc@5c00000 (PAS 12), qcom,glink/dsps (mbox 24),
+-	   qcom,smp2p-dsps (items 481/430, mbox 26), memory pil_slpi_region@97b00000 */
++	   qcom,smp2p-dsps (items 481/430, mbox 26), memory pil_slpi_region@97b00000; its dt
++	   keeps the proxy regulators on (qcom,keep-proxy-regs-on), so its rails stay ours */
+ 	{ "slpi", 0x86000000UL, 0x00200000u, 0x97b00000u, 0x01400000u, 0, 0x17c0000cu, 24, 26, 0, { "lcx.lvl", "lmx.lvl" }, 384,
+-	  12, 3, 430, 481, 424, 10, true, "slpi", "slpi" },
++	  12, 3, 430, 481, 424, 10, true, true, "slpi", "slpi" },
+ };
+ static const struct adsp_board *board = &adsp_boards[0];
+ 
+@@ -1961,10 +1964,11 @@ step_start(void)
+ 			}
+ 			if ((state & DSP_HANDOVER) && !handed_over) {
+ 				handed_over = true;
+-				printf("adsp: %u: the DSP says it has asked for its own power (bit 2), %llu.%03llu ms after the start: ours is "
+-				    "given back\n", step, (now - started) / 1000, (now - started) % 1000);
++				printf("adsp: %u: the DSP says it has asked for its own power (bit 2), %llu.%03llu ms after the start: ours is %s\n",
++				    step, (now - started) / 1000, (now - started) % 1000, board->keep_proxy ?
++				    "kept (its dt's keep-proxy-regs-on: the sensor core's rails stay at the level it boots at)" : "given back");
+ 				lck_mtx_lock(&dsp_lock);
+-				if (rails_asked) {
++				if (rails_asked && !board->keep_proxy) {
+ 					rails(0);
+ 					rails_asked = false;
+ 				}

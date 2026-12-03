@@ -557,7 +557,16 @@ Of the ~81 original ios-sweet kernel patches:
   sizes the region by `highest - lowest`, as the stock loader does. A shifted
   header (paddr + `0x800000`) is not a workaround: MDT hash entry 0 is the
   SHA-384 of the stock ELF header + program headers, so the signed table rejects
-  any header edit.
+  any header edit. Confirmed in `slpi4`: TrustZone returns 0, the DSP says "up"
+  after 47 ms, GLINK links, and QRTR advertises 9 services including `0x190`
+  (node 9 port 12).
+- 0165 SLPI keep-proxy: the phone's dt for `qcom,ssc@5c00000` has both vdd_cx
+  and vdd_mx proxy votes at the 384 level and `qcom,keep-proxy-regs-on`; the
+  ADSP (`qcom,lpass`) has only vdd_cx and no keep. In `slpi4` the sensor
+  process's timer client (`TMR_CLNT_1`) starved and the virtual dog bit 40 s
+  after the DSP came up. The slpi board entry now keeps its
+  `lcx.lvl`/`lmx.lvl` level-384 votes after the handover instead of giving them
+  back.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

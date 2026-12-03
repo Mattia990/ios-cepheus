@@ -110,11 +110,25 @@ the cause candidate and the next experiment.
   headers, so changing the paddr fields breaks the signed hash table. The `slpi3` run
   confirmed it: step 2 accepts the shifted image, but TrustZone rejects the header at
   step 4 (`SCM 0x42000201` returns `-3145797`).
-- **Next.** Build 0164 via the `xnu` workflow and boot `slpi=1` with the stock
-  `/fw/slpi.mdt` + b files. Confirm the SLPI is up, GLINK links, and QRTR advertises
-  service `0x190`; then write the QMI client (patch 0165) and feed ALS/accelerometer
-  samples to IOHIDEvent. A fake event source is a useful diagnostic but not a fix. The
-  same SSC bring-up unlocks both features, so do them together.
+- **Patch 0164 confirmed (slpi4, 2026-12-03).** With the stock `/fw/slpi.mdt` + b
+  files, step 4 now returns 0; TrustZone takes the place (`0x1400000` at `0x97b00000`),
+  the 20 segments are written, the DSP is out of reset and says "up" 47 ms later, GLINK
+  links, and QRTR advertises 9 services, including service 400 (`0x190`) version 1,
+  instance 0, at node 9 port 12.
+- **SLPI watchdog (slpi4).** 40 s after the DSP came up (31 s after the link), the
+  sensor core's SMP2P `slave-kernel` went to `0x7`, and crash reason 424 said
+  `err_qdi.c:964:EF:sensor_process:0x1:TMR_CLNT_1:0x83:dog_virtual_user.c:240:USER-`:
+  the sensor process's timer client starved and the root PD's virtual dog bit. The
+  phone's dt gives `qcom,ssc@5c00000` both CX and MX proxy regulators at level 384 and
+  `qcom,keep-proxy-regs-on`; the ADSP has only CX and no keep.
+- **Patch 0165 (keep the SSC's proxy votes).** The board entry gains `keep_proxy`; for
+  `slpi=1` the `lcx.lvl`/`lmx.lvl` request at level 384 is kept after the DSP asks for
+  its own power, as the stock PIL driver does on this phone, instead of given back.
+- **Next.** Build 0165 via the `xnu` workflow and run `slpi=1` for at least 120 s; the
+  DSP must stay up past the old 40 s mark. Then write the SSC QMI client (service
+  `0x190`, libssc's SUID discovery) and feed ALS/accelerometer samples to IOHIDEvent. A
+  fake event source is a useful diagnostic but not a fix. The same SSC bring-up unlocks
+  both features, so do them together.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
