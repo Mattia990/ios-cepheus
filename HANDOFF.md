@@ -5,6 +5,40 @@ Last updated **2026-12-03** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
+### Maps: selective-restore build installed, test blocked on battery (2026-12-03)
+
+- **Build installed.** Artifact from `userland` for `899974e`: `SweetMetal2`
+  `e8275599dd8db43edf6ea0ea1c7488f9b056e320f5a4a0f8699485a3337ffd43`
+  (21,704,560 bytes), `libvulkan_freedreno.dylib`
+  `60146365d6fe3458d90a92347c2063e839a808c24d3db09fe9f93bea22baa59e`
+  (17,294,896 bytes), `CodeResources`
+  `791eade539f8146facc05419ad0f76454850c2ac40e7af6f072c0437f2ccea8d`
+  (2,042 bytes); `Info.plist` unchanged `82f7230b...`.
+- **Install method.** The file server on 2223 was not reachable, so the files
+  were pushed with the phone's dropbear `scp -t` to
+  `/var/local/bin/SweetMetal2.stage-899974e`,
+  `/var/local/bin/libvulkan_freedreno.stage-899974e.dylib` and
+  `/var/local/CodeResources.stage-899974e`, pulled back and hashed, then swapped
+  with `/var/local/bin/rename` over the live regular-file paths (the bundle
+  executable and the dylib are regular files on this image, not symlinks).
+  `backboardd` was restarted (old pid 1304, new pid 1745); the new process
+  logged its `SWEETMTL_*` env lines. Every live path was pulled back and matches
+  the artifact.
+- **Battery is draining.** `SweetBatteryPercent=14`, raw 462/3300, charger
+  state 3, `AppleRawExternalConnected=Yes`, `FullyCharged=No`; it fell from
+  495 to 462 while the phone was idle. The source is weaker than the load, so
+  the phone is not charging. Maps was not launched; the pan/zoom test must wait
+  until the battery is charged (and touch needs a cold power-on anyway).
+- **Normal env.** `/var/local/mtl2-env` is the 193-byte `4e7d3e56...` file
+  (LAYERS/SNAP/COMPOSITOR/KILLGEOM/INTROSPECT/CLEARBG/DESTFIX only). The log
+  was not truncated after the `backboardd` restart; the new pid's lines are at
+  the end. When the test runs, start from a clean log.
+- **What to check.** Normal env, launch Maps, confirm the map draws and the card
+  is visible at y=487, then pan/zoom after a cold boot. If the map is black,
+  re-run with `SWEETMTL_MAPRESTORE=all`; if that restores it, the selective rule
+  missed the wiping pass. If the bars are still black with `=all`, the cause is
+  not the restore.
+
 ### Maps: the restore is still required; SHEETFIX and ONLYMAP do not fix scanout (2026-12-03)
 
 - **A/B without the restore.** Env `SWEETMTL_PRESENT=transaction`, `MAPBLIT=0`,
