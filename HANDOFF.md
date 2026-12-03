@@ -30,9 +30,19 @@ Last updated **2026-12-03** (newest work first under "Start here"). Read this fi
   the phone is not charging. Maps was not launched; the pan/zoom test must wait
   until the battery is charged (and touch needs a cold power-on anyway).
 - **Normal env.** `/var/local/mtl2-env` is the 193-byte `4e7d3e56...` file
-  (LAYERS/SNAP/COMPOSITOR/KILLGEOM/INTROSPECT/CLEARBG/DESTFIX only). The log
-  was not truncated after the `backboardd` restart; the new pid's lines are at
-  the end. When the test runs, start from a clean log.
+  (LAYERS/SNAP/COMPOSITOR/KILLGEOM/INTROSPECT/CLEARBG/DESTFIX only).
+- **Launch check passed (warm, no touch).** Maps launched as pid 1872 on
+  `backboardd` 1745 with the normal env: 5 compositor imports, 8 logged passes,
+  60 `maps draw`, 24 `maprestore copied ... 1125x1329 top 132`, and the card
+  pass (`scissor 0,1461 1125x975`). The `maprestore` log is capped at the first
+  24 lines and the `S` telemetry row's `R` is render passes (2077), not restores,
+  so the true restore count is not in the log. The display probes of the scanout moved from
+  `mean 45.0 43.0 41.1 center 47,45,43` at launch to `mean 84.0 42.6 27.8 center
+  143,61,28 upper 130,57,33`, i.e. the map, not black. Maps was killed after the
+  log pull; this was a launch check only (touch needs a cold power-on). The card
+  at y=487 and the status/search bars still need a visual check during pan/zoom.
+- **Battery during the launch.** Fell from 462 to 429 (14% to 13%) in under a
+  minute of map rendering; charger state 3, external connected, not charging.
 - **What to check.** Normal env, launch Maps, confirm the map draws and the card
   is visible at y=487, then pan/zoom after a cold boot. If the map is black,
   re-run with `SWEETMTL_MAPRESTORE=all`; if that restores it, the selective rule
