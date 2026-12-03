@@ -538,6 +538,12 @@ Of the ~81 original ios-sweet kernel patches:
   `ml_io_map_unmappable` (kernel_map); the north tile's 528 KB `kmem_alloc`
   failed in the 8 MB `io_submap` once the audio stack had mapped its registers
   (2026-11-22 panic at 28.5 s).
+- 0162 charger: reads APSD status/result, ICL, ICL options/override, charging
+  enable, `CHGR_CFG2`, FCC, FV, AICL status, TYPEC sink and USBIN suspend, and
+  publishes them as `SweetBatteryRaw*`. `cepheuscharger=1|2|3|9` (default off)
+  programs the EE0 SPMI write channel: 1.5 A, 3 A, 500 mA, or APSD-selected
+  ICL; it also clears USBIN suspend and charger inhibit and sets
+  `CHARGING_ENABLE_CMD`. `sweet_spmi_write()` refuses APIDs not owned by EE0.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

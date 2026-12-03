@@ -1,0 +1,464 @@
+diff --git a/bsd/dev/sweet_spmi.c b/bsd/dev/sweet_spmi.c
+index d97eb8a..5bb4e05 100644
+--- a/bsd/dev/sweet_spmi.c
++++ b/bsd/dev/sweet_spmi.c
+@@ -1,7 +1,8 @@
+ /*
+  * Battery-only adaptation of input/sweet_keys.c, observer EXT_READL.
+- * PMIC READ ONLY. The only MMIO store issues a one-byte read command.
+- * No interrupt clear, peripheral enable, charger config, or PMIC writes.
++ * PMIC reads use the observer (read-only); charger configuration uses the
++ * AP's SPMI read/write channel for APIDs owned by EE0. Writes are only
++ * issued when the caller explicitly enables them (cepheuscharger).
+  * Init is serialized by the single built-in SweetBattery personality.
+  * Battery APIDs are disjoint from the existing keys' 008/4c1 APIDs.
+  * Also the PM8150 RTC (peripheral 0x60) for the time of day
+@@ -18,17 +19,22 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ 
+ #define SP_CORE_PA 0x0c440000u
++#define SP_CHNL_PA 0x0c600000u
+ #define SP_OBS_PA  0x0e600000u
+ #define SP_CFG_PA  0x0c40a000u
+ #define SP_NO_APID 0xffffu
+ #define SP_USID_PM8150B 2u
++#define SP_EE 0u
+ 
+-static vm_offset_t sp_core, sp_obs, sp_cfg;
++static vm_offset_t sp_core, sp_chnl, sp_obs, sp_cfg;
+ static IOLock *sp_lock;
+ static unsigned sp_count;
+ static bool sp_attempted, sp_ready;
+-/* A timed-out command may complete late: never reuse that lane this boot. */
++/* A timed-out read may complete late: never reuse that lane this boot. */
+ static bool sp_poisoned[512];
++/* A failed write leaves the RW channel in an unknown state. */
++static bool sp_write_poisoned[512];
++static uint16_t sp_chnl_apid = SP_NO_APID;
+ 
+ static uint32_t
+ sp_rd(vm_offset_t base, unsigned off)
+@@ -55,6 +61,34 @@ sp_find_apid(unsigned ppid)
+ 	return found;
+ }
+ 
++static unsigned
++sp_owner(uint16_t apid)
++{
++	return sp_rd(sp_cfg, 0x700u + 4u * apid) & 7u;
++}
++
++static bool
++sp_addr_allowed(unsigned sid, unsigned addr)
++{
++	unsigned peripheral = addr >> 8;
++	if (addr > 0xffffu) {
++		return false;
++	}
++	if (sid == 0) {
++		return peripheral == 0x10 || peripheral == 0x11 ||
++		    peripheral == 0x12 || peripheral == 0x13 ||
++		    peripheral == 0x48 || peripheral == 0x60;
++	}
++	if (sid == SP_USID_PM8150B) {
++		/* CHGR/DCDC/BATIF/USBIN/TYPEC, MISC (AICL) and FG
++		 * batt-soc/batt-info. */
++		return (peripheral >= 0x10 && peripheral <= 0x13) ||
++		    peripheral == 0x15 || peripheral == 0x16 ||
++		    peripheral == 0x40 || peripheral == 0x41;
++	}
++	return false;
++}
++
+ int
+ sweet_spmi_init(void)
+ {
+@@ -82,8 +116,14 @@ sweet_spmi_init(void)
+ 		return -1;
+ 	}
+ 	sp_ready = true;
+-	printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
+-	    arb_version, sp_count);
++	uint16_t chgr = sp_find_apid((SP_USID_PM8150B << 8) | 0x10);
++	if (chgr != SP_NO_APID) {
++		printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, SMB5 CHGR APID=%u owner=%u\n",
++		    arb_version, sp_count, chgr, sp_owner(chgr));
++	} else {
++		printf("SWEET BATTERY: SPMI arb=%#x APIDs=%u, observer reads only\n",
++		    arb_version, sp_count);
++	}
+ 	return 0;
+ }
+ 
+@@ -92,27 +132,11 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
+ 	/* Restrict access to the battery blocks, the RTC (0x60) and the
+ 	 * PM8150B charger/fuel gauge (USID 2); keys retain their own lanes. */
+-	unsigned peripheral = addr >> 8;
+-	if (!sp_ready || !out || addr > 0xffffu) {
+-		return -1;
+-	}
+-	if (sid == 0) {
+-		if (peripheral != 0x10 && peripheral != 0x11 &&
+-		    peripheral != 0x12 && peripheral != 0x13 &&
+-		    peripheral != 0x48 && peripheral != 0x60) {
+-			return -1;
+-		}
+-	} else if (sid == SP_USID_PM8150B) {
+-		/* CHGR/DCDC/BATIF/USBIN and FG batt-soc/batt-info. */
+-		if (!((peripheral >= 0x10 && peripheral <= 0x13) ||
+-		    peripheral == 0x40 || peripheral == 0x41)) {
+-			return -1;
+-		}
+-	} else {
++	if (!sp_ready || !out || !sp_addr_allowed(sid, addr)) {
+ 		return -1;
+ 	}
+ 	IOLockLock(sp_lock);
+-	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
++	uint16_t apid = sp_find_apid((sid << 8) | (addr >> 8));
+ 	if (apid == SP_NO_APID || sp_poisoned[apid]) {
+ 		IOLockUnlock(sp_lock);
+ 		return -1;
+@@ -141,4 +165,73 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ 	IOLockUnlock(sp_lock);
+ 	return -1;
+ }
++
++int
++sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value)
++{
++	if (!sp_ready || !sp_addr_allowed(sid, addr)) {
++		return -1;
++	}
++	IOLockLock(sp_lock);
++	uint16_t apid = sp_find_apid((sid << 8) | (addr >> 8));
++	if (apid == SP_NO_APID || sp_write_poisoned[apid]) {
++		IOLockUnlock(sp_lock);
++		return -1;
++	}
++	unsigned owner = sp_owner(apid);
++	if (owner != SP_EE) {
++		printf("SWEET BATTERY: SPMI write denied sid=%u addr=%#x APID=%u owner=%u\n",
++		    sid, addr, apid, owner);
++		IOLockUnlock(sp_lock);
++		return -1;
++	}
++	if (sp_chnl_apid != apid) {
++		vm_offset_t map = ml_io_map(SP_CHNL_PA + 0x10000u * apid, 0x1000);
++		if (!map) {
++			printf("SWEET BATTERY: SPMI RW mapping failed APID=%u\n", apid);
++			IOLockUnlock(sp_lock);
++			return -1;
++		}
++		sp_chnl = map;
++		sp_chnl_apid = apid;
++	}
++	/* WDATA0, then EXT_WRITEL with byte count 0. */
++	*(volatile uint32_t *)(sp_chnl + 0x10u) = value;
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(sp_chnl + 0x00u) = (addr & 0xffu) << 4;
++	__asm__ volatile("dsb osh" ::: "memory");
++	for (unsigned i = 0; i < 1000; ++i) {
++		uint32_t status = sp_rd(sp_chnl, 0x08u);
++		if (status & 1u) {
++			if (status & 0x0eu) {
++				printf("SWEET BATTERY: SPMI write failed sid=%u addr=%#x APID=%u status=%#x\n",
++				    sid, addr, apid, status);
++				sp_write_poisoned[apid] = true;
++				IOLockUnlock(sp_lock);
++				return -1;
++			}
++			IOLockUnlock(sp_lock);
++			return 0;
++		}
++		delay(1);
++	}
++	sp_write_poisoned[apid] = true;
++	printf("SWEET BATTERY: SPMI write timeout sid=%u addr=%#x APID=%u\n",
++	    sid, addr, apid);
++	IOLockUnlock(sp_lock);
++	return -1;
++}
++
++int
++sweet_spmi_owner(unsigned sid, unsigned addr)
++{
++	if (!sp_ready || !sp_addr_allowed(sid, addr)) {
++		return -1;
++	}
++	IOLockLock(sp_lock);
++	uint16_t apid = sp_find_apid((sid << 8) | (addr >> 8));
++	int owner = apid == SP_NO_APID ? -1 : (int)sp_owner(apid);
++	IOLockUnlock(sp_lock);
++	return owner;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+diff --git a/bsd/dev/sweet_spmi.h b/bsd/dev/sweet_spmi.h
+index 45565d1..8661cf5 100644
+--- a/bsd/dev/sweet_spmi.h
++++ b/bsd/dev/sweet_spmi.h
+@@ -8,6 +8,10 @@ extern "C" {
+ int sweet_spmi_init(void);
+ /* Thread context only; 0 success, -1 failure; *out unchanged on failure. */
+ int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++/* Thread context only; 0 success, -1 failure. Writes only APIDs owned by EE0. */
++int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value);
++/* Write-EE of the APID that maps this peripheral, or -1. */
++int sweet_spmi_owner(unsigned sid, unsigned addr);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/iokit/Kernel/arm/SweetBattery.cpp b/iokit/Kernel/arm/SweetBattery.cpp
+index 270cd8e..47f7d78 100644
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -18,9 +18,12 @@
+ /* bsd/dev/sweet_spmi.c */
+ extern "C" int sweet_spmi_init(void);
+ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++extern "C" int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value);
++extern "C" int sweet_spmi_owner(unsigned sid, unsigned addr);
+ 
+ /* PM8150B (SPMI USID 2) FG-gen4 and SMB5 registers, from the vendor fg-reg.h
+- * and smb5-reg.h. Every access below is an SPMI observer read. */
++ * and smb5-reg.h. Every access below is an SPMI observer read; the charger
++ * path uses the EE0 read/write channel only when cepheuscharger is set. */
+ #define PM8150B_USID         2
+ #define FG_BATT_SOC_SUBTYPE  0x4005
+ #define FG_MONOTONIC_SOC     0x4009
+@@ -41,6 +44,23 @@ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ #define SMB5_CHARGER_TEMP    0x100d
+ #define SMB5_POWER_PATH      0x110b
+ #define SMB5_USBIN_STATUS    0x1310
++#define SMB5_APSD_STATUS     0x1307
++#define SMB5_APSD_RESULT     0x1308
++#define SMB5_ICL_CFG         0x1370
++#define SMB5_ICL_OPTIONS     0x1366
++#define SMB5_ICL_OVERRIDE    0x1342
++#define SMB5_USBIN_LOAD_CFG  0x1365
++#define SMB5_USBIN_CMD_IL    0x1340
++#define SMB5_CHARGING_ENABLE 0x1042
++#define SMB5_CHGR_CFG2       0x1051
++#define SMB5_FAST_CHARGE_CURRENT 0x1061
++#define SMB5_FLOAT_VOLTAGE   0x1070
++#define SMB5_AICL_OPTIONS    0x1380
++#define SMB5_AICL_CMD        0x1644
++#define SMB5_ICL_MAX_STATUS  0x1106
++#define SMB5_AICL_ICL_STATUS 0x1108
++#define SMB5_AICL_STATUS     0x110a
++#define SMB5_TYPEC_SNK_STATUS 0x1506
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -53,8 +73,10 @@ private:
+ 	IOWorkLoop *fLoop;
+ 	IOTimerEventSource *fTimer;
+ 	bool fTimerAdded, fRunning, fReal, fCepheus, fHaveSample;
++	bool fChargerProgram, fChargerProgrammed, fLastUsbPresent;
+ 	unsigned fDesignMah;
+ 	int fLastMode;
++	int fChargerMode;
+ 	void putNumber(const char *key, UInt32 value);
+ 	void putBool(const char *key, bool value);
+ 	void publish(unsigned percent, unsigned mv, int ma, bool external,
+@@ -62,6 +84,8 @@ private:
+ 	    bool socEstimated, int tempCenti, bool tempValid);
+ 	void poll(void);
+ 	void pollCepheus(void);
++	void programCharger(uint8_t apsd, uint8_t result);
++	bool writeMasked(unsigned addr, uint8_t mask, uint8_t value);
+ 	bool probeCepheus(void);
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+@@ -88,6 +112,8 @@ SweetBattery::init(OSDictionary *dictionary)
+ 	fLoop = NULL;
+ 	fTimer = NULL;
+ 	fTimerAdded = fRunning = fReal = fCepheus = fHaveSample = false;
++	fChargerProgram = fChargerProgrammed = fLastUsbPresent = false;
++	fChargerMode = 0;
+ 	fDesignMah = 5020;
+ 	if (dictionary) {
+ 		OSCollectionIterator *it = OSCollectionIterator::withCollection(dictionary);
+@@ -303,6 +329,86 @@ SweetBattery::scaleMsoc(unsigned raw)
+ 	return ((raw - 1) * 98 + 126) / 253 + 1;
+ }
+ 
++/* Read-modify-write one byte over the EE0 channel. The vendor charger
++ * driver is not running, so no other writer races these fields. */
++bool
++SweetBattery::writeMasked(unsigned addr, uint8_t mask, uint8_t value)
++{
++	uint8_t old = 0;
++	if (!readByte(PM8150B_USID, addr, &old)) {
++		return false;
++	}
++	uint8_t next = (uint8_t)((old & (uint8_t)~mask) | (value & mask));
++	if (next == old) {
++		return true;
++	}
++	return sweet_spmi_write(PM8150B_USID, addr, next) == 0;
++}
++
++/* Optional, off by default (cepheuscharger=1|2|3|9). The read-only backend
++ * never programs the SMB5, so the bootloader's input-current limit and
++ * charging-enable state survive into iOS. Reprogram only on a fresh attach. */
++void
++SweetBattery::programCharger(uint8_t apsd, uint8_t result)
++{
++	unsigned ma;
++	const char *source;
++
++	if (fChargerMode == 9) {
++		if (result & 0x08u) {
++			ma = 1500; source = "DCP";
++		} else if (result & 0x04u) {
++			ma = 1500; source = "CDP";
++		} else if (result & 0x10u) {
++			ma = 1000; source = "FLOAT";
++		} else {
++			ma = 500; source = "SDP";
++		}
++	} else if (fChargerMode == 2) {
++		ma = 3000; source = "fixed 3A";
++	} else if (fChargerMode == 3) {
++		ma = 500; source = "fixed 500mA";
++	} else {
++		ma = 1500; source = "fixed 1.5A";
++	}
++	uint8_t raw = (uint8_t)(ma / 50u);
++	int owner = sweet_spmi_owner(PM8150B_USID, SMB5_ICL_CFG);
++	/* Vendor high-current flow: ICL value, USBIN charging mode, hardware
++	 * (not USB-500) override, override after APSD, then enable. */
++	bool suspendOk = writeMasked(SMB5_USBIN_CMD_IL, 0x01u, 0x00u);
++	bool iclOk = writeMasked(SMB5_ICL_CFG, 0xffu, raw);
++	bool modeOk = writeMasked(SMB5_ICL_OPTIONS, 0x01u, 0x01u);
++	bool overrideOk = writeMasked(SMB5_ICL_OVERRIDE, 0x01u, 0x00u);
++	bool afterOk = writeMasked(SMB5_USBIN_LOAD_CFG, 0x10u, 0x10u);
++	bool inhibitOk = writeMasked(SMB5_CHGR_CFG2, 0x01u, 0x00u);
++	bool enableOk = writeMasked(SMB5_CHARGING_ENABLE, 0x01u, 0x01u);
++	/* The vendor driver restarts AICL after changing the limit (SDP has no
++	 * AICL loop). This lets a collapsed input recover to the new ICL. */
++	bool aiclOk = true;
++	if (fChargerMode != 9 || !(result & 0x01u)) {
++		aiclOk = writeMasked(SMB5_AICL_CMD, 0x01u, 0x01u);
++	}
++	uint8_t rbIcl = 0, rbEn = 0, rbCfg2 = 0, rbOvr = 0, rbOpt = 0;
++	uint8_t rbLoad = 0, rbSus = 0;
++	bool rbIclOk = readByte(PM8150B_USID, SMB5_ICL_CFG, &rbIcl);
++	bool rbEnOk = readByte(PM8150B_USID, SMB5_CHARGING_ENABLE, &rbEn);
++	bool rbCfg2Ok = readByte(PM8150B_USID, SMB5_CHGR_CFG2, &rbCfg2);
++	bool rbOvrOk = readByte(PM8150B_USID, SMB5_ICL_OVERRIDE, &rbOvr);
++	bool rbOptOk = readByte(PM8150B_USID, SMB5_ICL_OPTIONS, &rbOpt);
++	bool rbLoadOk = readByte(PM8150B_USID, SMB5_USBIN_LOAD_CFG, &rbLoad);
++	bool rbSusOk = readByte(PM8150B_USID, SMB5_USBIN_CMD_IL, &rbSus);
++	IOLog("SWEET BATTERY: charger program mode=%d %s %u mA (APSD %#x/%#x) owner=%d suspend=%d icl=%d mode=%d override=%d after=%d inhibit=%d enable=%d aicl=%d\n",
++	    fChargerMode, source, ma, (unsigned)apsd, (unsigned)result, owner,
++	    suspendOk, iclOk, modeOk, overrideOk, afterOk, inhibitOk,
++	    enableOk, aiclOk);
++	IOLog("SWEET BATTERY: charger readback icl=%#x chgen=%#x cfg2=%#x iclopt=%#x ovr=%#x load=%#x suspend=%#x%s\n",
++	    (unsigned)rbIcl, (unsigned)rbEn, (unsigned)rbCfg2,
++	    (unsigned)rbOpt, (unsigned)rbOvr, (unsigned)rbLoad,
++	    (unsigned)rbSus,
++	    (rbIclOk && rbEnOk && rbCfg2Ok && rbOvrOk && rbOptOk &&
++	    rbLoadOk && rbSusOk) ? "" : " (partial read)");
++}
++
+ bool
+ SweetBattery::probeCepheus(void)
+ {
+@@ -418,6 +524,26 @@ SweetBattery::pollCepheus(void)
+ 	bool statusValid = readByte(PM8150B_USID, SMB5_CHARGER_STATUS, &charger);
+ 	bool errorValid = readByte(PM8150B_USID, SMB5_CHARGER_ERROR, &error);
+ 	bool thermalValid = readByte(PM8150B_USID, SMB5_CHARGER_TEMP, &thermal);
++	uint8_t apsd = 0, result = 0, icl = 0, chgen = 0, cfg2 = 0;
++	uint8_t fcc = 0, fv = 0, iclopt = 0, ovr = 0, load = 0;
++	uint8_t aiclopt = 0, aicl = 0, iclmax = 0, aiclstat = 0, typec = 0;
++	uint8_t suspend = 0;
++	bool apsdValid = readByte(PM8150B_USID, SMB5_APSD_STATUS, &apsd);
++	bool resultValid = readByte(PM8150B_USID, SMB5_APSD_RESULT, &result);
++	bool iclValid = readByte(PM8150B_USID, SMB5_ICL_CFG, &icl);
++	bool chgenValid = readByte(PM8150B_USID, SMB5_CHARGING_ENABLE, &chgen);
++	bool cfg2Valid = readByte(PM8150B_USID, SMB5_CHGR_CFG2, &cfg2);
++	bool fccValid = readByte(PM8150B_USID, SMB5_FAST_CHARGE_CURRENT, &fcc);
++	bool fvValid = readByte(PM8150B_USID, SMB5_FLOAT_VOLTAGE, &fv);
++	bool icloptValid = readByte(PM8150B_USID, SMB5_ICL_OPTIONS, &iclopt);
++	bool ovrValid = readByte(PM8150B_USID, SMB5_ICL_OVERRIDE, &ovr);
++	bool loadValid = readByte(PM8150B_USID, SMB5_USBIN_LOAD_CFG, &load);
++	bool aicloptValid = readByte(PM8150B_USID, SMB5_AICL_OPTIONS, &aiclopt);
++	bool aiclValid = readByte(PM8150B_USID, SMB5_AICL_STATUS, &aicl);
++	bool iclmaxValid = readByte(PM8150B_USID, SMB5_ICL_MAX_STATUS, &iclmax);
++	bool aiclstatValid = readByte(PM8150B_USID, SMB5_AICL_ICL_STATUS, &aiclstat);
++	bool typecValid = readByte(PM8150B_USID, SMB5_TYPEC_SNK_STATUS, &typec);
++	bool suspendValid = readByte(PM8150B_USID, SMB5_USBIN_CMD_IL, &suspend);
+ 	if (usbValid) {
+ 		external = (usbin & 0x10u) != 0;
+ 	} else if (pathValid) {
+@@ -451,10 +577,48 @@ SweetBattery::pollCepheus(void)
+ 	putNumber("SweetBatteryRawTemp", rawTempOut);
+ 	putNumber("SweetBatterySocReady", socValid);
+ 	putNumber("SweetBatteryChargerState", statusValid ? (charger & 7u) : 0xffu);
++	if (apsdValid) putNumber("SweetBatteryRawAPSDStatus", apsd);
++	if (resultValid) putNumber("SweetBatteryRawAPSDResult", result);
++	if (iclValid) putNumber("SweetBatteryRawICL", icl);
++	if (chgenValid) putNumber("SweetBatteryRawChgEnable", chgen);
++	if (cfg2Valid) putNumber("SweetBatteryRawChgrCfg2", cfg2);
++	if (fccValid) putNumber("SweetBatteryRawFCC", fcc);
++	if (fvValid) putNumber("SweetBatteryRawFV", fv);
++	if (icloptValid) putNumber("SweetBatteryRawICLOptions", iclopt);
++	if (ovrValid) putNumber("SweetBatteryRawICLOverride", ovr);
++	if (loadValid) putNumber("SweetBatteryRawUSBINLoad", load);
++	if (aicloptValid) putNumber("SweetBatteryRawAICLOptions", aiclopt);
++	if (aiclValid) putNumber("SweetBatteryRawAICLStatus", aicl);
++	if (iclmaxValid) putNumber("SweetBatteryRawICLMax", iclmax);
++	if (aiclstatValid) putNumber("SweetBatteryRawAICLICL", aiclstat);
++	if (typecValid) putNumber("SweetBatteryRawTypeC", typec);
++	if (suspendValid) putNumber("SweetBatteryRawUSBINSuspend", suspend);
++
++	if (fChargerProgram) {
++		if (external != fLastUsbPresent) {
++			fChargerProgrammed = false;
++			fLastUsbPresent = external;
++		}
++		if (external && !fChargerProgrammed && apsdValid &&
++		    (apsd & 0x01u) && resultValid) {
++			programCharger(apsd, result);
++			fChargerProgrammed = true;
++		}
++	}
++
+ 	if (!fHaveSample) {
+ 		IOLog("SWEET BATTERY: FG sample msoc=%u ready=%d percent=%u vbatt=%u mV ibatt=%d mA temp=%d charger=%#x\n",
+ 		    (unsigned)msoc, socValid, percent, mv, ma, tempCenti,
+ 		    (unsigned)charger);
++		IOLog("SWEET BATTERY: SMB5 apsd=%#x result=%#x typec=%#x usbin=%#x path=%#x status=%#x err=%#x temp=%#x suspend=%#x\n",
++		    (unsigned)apsd, (unsigned)result, (unsigned)typec,
++		    (unsigned)usbin, (unsigned)path, (unsigned)charger,
++		    (unsigned)error, (unsigned)thermal, (unsigned)suspend);
++		IOLog("SWEET BATTERY: SMB5 icl=%#x chgen=%#x cfg2=%#x fcc=%#x fv=%#x iclopt=%#x ovr=%#x load=%#x aiclopt=%#x aicl=%#x iclmax=%#x aiclstat=%#x\n",
++		    (unsigned)icl, (unsigned)chgen, (unsigned)cfg2,
++		    (unsigned)fcc, (unsigned)fv, (unsigned)iclopt,
++		    (unsigned)ovr, (unsigned)load, (unsigned)aiclopt,
++		    (unsigned)aicl, (unsigned)iclmax, (unsigned)aiclstat);
+ 	}
+ 	fHaveSample = true;
+ 	publish(percent, mv, ma, external, capable, charging, full,
+@@ -538,6 +702,18 @@ SweetBattery::start(IOService *provider)
+ 	    sizeof(cepheus));
+ 	int real = 0;
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
++	int charger = 0;
++	bool chargerArg = PE_parse_boot_argn("cepheuscharger", &charger,
++	    sizeof(charger));
++	if (chargerArg && (charger == 1 || charger == 2 || charger == 3 ||
++	    charger == 9)) {
++		fChargerMode = charger;
++		fChargerProgram = true;
++		IOLog("SWEET BATTERY: cepheuscharger=%d enabled\n", charger);
++	} else if (chargerArg) {
++		IOLog("SWEET BATTERY: cepheuscharger=%d ignored (1|2|3|9)\n",
++		    charger);
++	}
+ 	bool spmi = sweet_spmi_init() == 0;
+ 	bool wantCepheus = !cepheusArg || cepheus != 0;
+ 	if (spmi && wantCepheus && probeCepheus()) {

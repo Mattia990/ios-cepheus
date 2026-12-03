@@ -16,20 +16,30 @@ the cause candidate and the next experiment.
   pack falls (1056 -> 990 raw, 32% -> 30%) during a pan. `SweetBatteryRawIBATT=385`
   converts to about **-188 mA** (negative = out of the pack). The source is weaker than
   the load, so the phone is not charging even though the charger reports a CC state.
+- **Latest baseline (2026-12-03).** 891/3300 (27%), charger state 3,
+  `AppleRawExternalConnected=Yes`, `IsCharging=No`, raw VBATT 31158 (~3.804 V, matches
+  TWRP's 3.79 V), raw IBATT 203 (~-99 mA), `SweetBatteryRawTemp=0` (invalid). The earlier
+  3.1 V reading was not the cell voltage; the pack is near 3.8 V and only the net
+  current is wrong.
 - **Cause candidate.** The cepheus backend is read-only. `sweet_spmi.c` and
   `SweetBattery::pollCepheus` never program the SMB5: no input-current limit, no
   charging-enable, no fast-charge current. The PMIC keeps whatever the bootloader left
   (typically USB SDP 500 mA or less), so a wall charger is treated like a PC port. Patch
   0149's header says this explicitly: "No interrupt clear, peripheral enable, charger
   config, or PMIC writes."
-- **Next.** Add readback of `USBIN_CURRENT_LIMIT_CFG`, `CHARGING_ENABLE_CMD`,
-  `CHGR_FAST_CHARGE_CURRENT_CFG` and `APSD_RESULT` to the battery log, then program an
-  ICL for DCP (1.5-3 A) vs SDP (500 mA), enable charging, and set a safe fast-charge
-  current. Test on a wall charger with a USB power meter, using Wi-Fi SSH only.
-- **Also check.** The FG reports 3.1 V at 30% while TWRP reported 3.79 V at 35%. Verify
-  the VBATT scale/shadow read before trusting the voltage. The percentage is the FG MSOC,
-  which may be calibrated for a different pack; compare with Android/TWRP at the same
-  time. If the pack is genuinely worn, a known-good battery is the reference.
+- **Patch 0162 (ready, not yet built).** Readback of APSD status/result, ICL, ICL
+  options/override, charging enable, `CHGR_CFG2`, FCC, FV, AICL status, TYPEC sink and
+  USBIN suspend, published as `SweetBatteryRaw*`. `cepheuscharger=1|2|3|9` (default
+  off) programs ICL 1.5 A / 3 A / 500 mA / APSD-selected, clears USBIN suspend and
+  charger inhibit, and sets `CHARGING_ENABLE_CMD`. The write path uses the EE0 SPMI
+  channel and refuses APIDs not owned by EE0.
+- **Next.** Build 0162 in the `xnu` workflow, boot with `cepheuscharger=0`, and read the
+  `SweetBatteryRaw*` properties/log. If the owner is 0, boot the same kernel with
+  `cepheuscharger=1` (1.5 A) and check that `SweetBatteryRawIBATT` turns positive and
+  `IsCharging=Yes`. Test `=2` (3 A) only if APSD and the charger/cable support it.
+- **Also check.** The percentage is the FG MSOC, which may be calibrated for a different
+  pack; compare with Android/TWRP at the same time. If the pack is genuinely worn, a
+  known-good battery is the reference.
 
 **2. Performance (userland-only, cheap).**
 - **Observation.** UI baseline ~28 fps, `backboardd` 115% CPU, 3 submits per presented
