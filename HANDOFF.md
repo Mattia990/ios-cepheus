@@ -5,7 +5,90 @@ Last updated **2026-12-03** (newest work first under "Start here"). Read this fi
 
 ## Start here (next session)
 
-### Maps: selective-restore build installed, test blocked on battery (2026-12-03)
+### Next work: device gaps after Maps (2026-12-03)
+
+Maps is paused with the map visible on the scanout (details below). The remaining
+user-visible gaps, in the order to attack them. Each item separates what was observed from
+the cause candidate and the next experiment.
+
+**1. Charging (blocks every long test).**
+- **Observation.** `SweetBatteryChargerState=3`, `AppleRawExternalConnected=Yes`, but the
+  pack falls (1056 -> 990 raw, 32% -> 30%) during a pan. `SweetBatteryRawIBATT=385`
+  converts to about **-188 mA** (negative = out of the pack). The source is weaker than
+  the load, so the phone is not charging even though the charger reports a CC state.
+- **Cause candidate.** The cepheus backend is read-only. `sweet_spmi.c` and
+  `SweetBattery::pollCepheus` never program the SMB5: no input-current limit, no
+  charging-enable, no fast-charge current. The PMIC keeps whatever the bootloader left
+  (typically USB SDP 500 mA or less), so a wall charger is treated like a PC port. Patch
+  0149's header says this explicitly: "No interrupt clear, peripheral enable, charger
+  config, or PMIC writes."
+- **Next.** Add readback of `USBIN_CURRENT_LIMIT_CFG`, `CHARGING_ENABLE_CMD`,
+  `CHGR_FAST_CHARGE_CURRENT_CFG` and `APSD_RESULT` to the battery log, then program an
+  ICL for DCP (1.5-3 A) vs SDP (500 mA), enable charging, and set a safe fast-charge
+  current. Test on a wall charger with a USB power meter, using Wi-Fi SSH only.
+- **Also check.** The FG reports 3.1 V at 30% while TWRP reported 3.79 V at 35%. Verify
+  the VBATT scale/shadow read before trusting the voltage. The percentage is the FG MSOC,
+  which may be calibrated for a different pack; compare with Android/TWRP at the same
+  time. If the pack is genuinely worn, a known-good battery is the reference.
+
+**2. Performance (userland-only, cheap).**
+- **Observation.** UI baseline ~28 fps, `backboardd` 115% CPU, 3 submits per presented
+  frame, commit-to-complete 10-11 ms, GPU 31-37% busy. A Maps pan adds thousands of
+  draws (148,017 in the last run).
+- **Cause candidate.** With `MAPBLIT` on (the default) **or** `COMPOSITOR=1`, the
+  compositor's `logCompositorMapsDraw` runs for every draw and calls
+  `surfaceLooksLikeMap` on every 1125x2436 bound texture. `surfaceMean` flushes the whole
+  ~10.7 MiB allocation and samples it; within a pass the binding persists, so the flush
+  repeats per draw. The restore adds two ~6 MB blits per triggering pass.
+- **Next.** Cache the map classification per `IOSurfaceID` (re-check at most once per
+  second), add a real restore counter, then try one restore per display target per frame.
+  Measure with `COMPOSITOR=1` and with `MAPBLIT=0` + `COMPOSITOR=0` to separate the
+  diagnostic cost from the restore cost. This needs no kernel flash and can be tested as
+  soon as the battery can survive a run.
+
+**3. Auto-brightness and rotation (shared sensor prerequisite).**
+- **Observation.** The kernel publishes the fake `AppleARMBacklight` and drives the panel
+  DCS `0x51`; the panel brightness path exists. There is **no** ambient-light or
+  accelerometer driver in the tree. The live DTB exposes no AP-side ALS/accelerometer
+  nodes, and the kernel does not boot the SSC/SLPI sensor core or talk to `sns`.
+- **Consequence.** iOS has no lux input for auto-brightness and no accelerometer events
+  for auto-rotate. The UI can still change brightness through CoreBrightness/manual
+  slider; observe whether the level moves with the sensor covered before assuming
+  auto-brightness works. Auto-rotate is simply absent.
+- **Next.** Boot SLPI (PAS/GLINK/QRTR already exist for the modem) and enumerate the
+  `sns` services. If the sensor core answers, add an IOHIDEvent ALS/accelerometer client.
+  A fake event source is a useful diagnostic but not a fix. The same SSC bring-up
+  unlocks both features, so do them together.
+
+**4. GPS.**
+- **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
+  reach rendering; there is no GNSS data source. The modem (MPSS) is up for Wi-Fi and
+  exposes QMI services, but iOS locationd's GPS provider path is not ported.
+- **Next.** Enumerate QRTR/QMI services for `loc`/`gnss`; if the modem exposes a location
+  service, prototype a QMI LOC client and feed positions to iOS. If that path is closed,
+  a locationd shim/fixed coordinate is the short-term way to make Maps usable; document
+  it as fake, not GPS. Lower priority than sensors because Maps renders without the blue
+  dot.
+
+**5. Camera and flash (largest; keep deferred).**
+- **Observation.** `AVCaptureDevice` registers no cameras; `FigStartCaptureServers`
+  cannot find `com.apple.CMCapture`; the launchd-plist workaround only prevents the
+  SpringBoard capture-source wedge. The kernel has no camera sensor/CCI/CSIPHY/ISP
+  driver. The DTB has the camera nodes and pinctrl, so the hardware is mapped but unused.
+- **Flash/torch.** The WLED display-backlight driver is a starting point; the DTB has
+  `flash*`/`torch*`/`wled_flash` nodes. iOS torch UI goes through the camera stack, so a
+  kernel register test is the only near-term step; Control Center torch needs the
+  camera/AVCapture stack.
+- **Next.** Do not start the full camera bring-up until charging, performance and sensors
+  are done. A cheap experiment is to add a WLED flash/torch test ioctl and confirm the
+  LED and current; that also proves the PMIC/WLED path for a future camera flash.
+
+**Priority rationale.** Charging first because every GPU/sensor test is limited by the
+pack; performance second because it is userland-only and affects the whole UI; sensors
+third because auto-brightness and rotation share the SSC bring-up; GPS fourth; camera and
+flash last.
+
+### Maps: selective-restore build installed; cold-boot pan passed (2026-12-03)
 
 - **Build installed.** Artifact from `userland` for `899974e`: `SweetMetal2`
   `e8275599dd8db43edf6ea0ea1c7488f9b056e320f5a4a0f8699485a3337ffd43`
@@ -23,14 +106,16 @@ Last updated **2026-12-03** (newest work first under "Start here"). Read this fi
   executable and the dylib are regular files on this image, not symlinks).
   `backboardd` was restarted (old pid 1304, new pid 1745); the new process
   logged its `SWEETMTL_*` env lines. Every live path was pulled back and matches
-  the artifact.
+  the artifact. The exact push/pull/rename commands are in
+  `docs/maps-renderer.md` ("Installing a build without the file server").
 - **Battery is draining.** `SweetBatteryPercent=14`, raw 462/3300, charger
   state 3, `AppleRawExternalConnected=Yes`, `FullyCharged=No`; it fell from
   495 to 462 while the phone was idle. The source is weaker than the load, so
-  the phone is not charging. Maps was not launched; the pan/zoom test must wait
-  until the battery is charged (and touch needs a cold power-on anyway).
+  the phone is not charging. The later cold boot and pan ran at 32%; see the
+  pan result below.
 - **Normal env.** `/var/local/mtl2-env` is the 193-byte `4e7d3e56...` file
-  (LAYERS/SNAP/COMPOSITOR/KILLGEOM/INTROSPECT/CLEARBG/DESTFIX only).
+  (LAYERS/SNAP/COMPOSITOR/KILLGEOM/INTROSPECT/CLEARBG/DESTFIX only). The exact
+  contents and the A/B switches are in `docs/maps-renderer.md`.
 - **Launch check passed (warm, no touch).** Maps launched as pid 1872 on
   `backboardd` 1745 with the normal env: 5 compositor imports, 8 logged passes,
   60 `maps draw`, 24 `maprestore copied ... 1125x1329 top 132`, and the card
@@ -43,11 +128,26 @@ Last updated **2026-12-03** (newest work first under "Start here"). Read this fi
   at y=487 and the status/search bars still need a visual check during pan/zoom.
 - **Battery during the launch.** Fell from 462 to 429 (14% to 13%) in under a
   minute of map rendering; charger state 3, external connected, not charging.
-- **What to check.** Normal env, launch Maps, confirm the map draws and the card
-  is visible at y=487, then pan/zoom after a cold boot. If the map is black,
-  re-run with `SWEETMTL_MAPRESTORE=all`; if that restores it, the selective rule
-  missed the wiping pass. If the bars are still black with `=all`, the cause is
-  not the restore.
+- **Cold boot and real pan passed.** The phone was powered off and cold-booted
+  with the normal env (`backboardd` 59, `SpringBoard` 26, Maps 318). The scanout
+  showed the map after settling, with no black samples. A real pan produced
+  commits 1364 -> 2133, 148,017 draws and 401 blits; the last 10 display probes
+  were all map colours (`center 103,107,0`, `upper 99,111,19`), with no black
+  sample after boot and no `maprestore refused`. The card pass
+  `0,1461 1125x975` ran; the restore still copies only rows 132..1460, so the
+  status bar and card are outside it. The visual verdict on the card at y=487
+  and the status/search bars is still not recorded.
+- **Battery during the pan.** Fell from 1056 to 990 (32% to 30%) with charger
+  state 3 and external power connected: the source is weaker than the load.
+  This is the top blocker for longer GPU runs (see "Next work" above).
+- **What remains on Maps.** The map now survives launch and a real pan. The open
+  items are (a) the visual check of the card at y=487 and the status/search
+  bars, (b) a real restore counter (the log is capped at 24 lines; the `S` row's
+  `R` is render passes), and (c) the performance cost of the per-draw map
+  classification and the restore (see `docs/maps-renderer.md`). If the map ever
+  goes black again, re-run with `SWEETMTL_MAPRESTORE=all`; if that restores it,
+  the selective rule missed the wiping pass. If the bars are black with `=all`,
+  the cause is not the restore.
 
 ### Maps: the restore is still required; SHEETFIX and ONLYMAP do not fix scanout (2026-12-03)
 
