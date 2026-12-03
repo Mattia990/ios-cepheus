@@ -95,7 +95,7 @@ the cause candidate and the next experiment.
   transport (`hakios.adsp.c`) per board and adds a `slpi` entry selected by `slpi=1`:
   PAS 12, SMEM host 3, SMP2P items 430/481, crash reason 424, `/fw/slpi.mdt` +
   `/fw/slpi.b*`, APCS bits 24/26, `lcx.lvl`/`lmx.lvl`, memory `0x97b00000` + 20 MB, and
-  11 steps (QRTR and the SSC QMI, no APR). Sensors-only runs skip the audio, mic, SLIMbus and
+  10 steps at first (QRTR, no APR; 0166 adds the SSC QMI as step 11). Sensors-only runs skip the audio, mic, SLIMbus and
   battery paths. The SSC protocol is QMI over QRTR, service `0x190`, with protobuf
   payloads; libssc is the reference for message IDs and schemas.
 - **Firmware extracted and staged.** `tools/cepheus-audio-fw-extract.sh` pulls the

@@ -548,8 +548,8 @@ Of the ~81 original ios-sweet kernel patches:
   reason, firmware prefix, AOP image name, APCS doorbell bits, rails and step
   count from a board entry. A third entry is the sensor core (`slpi=1`): PAS
   12, SMEM host 3, items 430/481/424, `/fw/slpi.mdt` + `/fw/slpi.b*`, APCS
-  bits 24/26, `lcx.lvl`/`lmx.lvl`, memory `0x97b00000` + 20 MB, 11 steps (QRTR
-  and the SSC QMI, but no APR). Sensors-only runs skip the audio, mic, SLIMbus and battery
+  bits 24/26, `lcx.lvl`/`lmx.lvl`, memory `0x97b00000` + 20 MB, 10 steps at first
+  (QRTR, no APR; 0166 adds the SSC QMI as step 11). Sensors-only runs skip the audio, mic, SLIMbus and battery
   bring-up/teardown. Built and staged; the stock firmware is extracted from the
   phone's modem partition (`tools/cepheus-audio-fw-extract.sh`).
 - 0164 SLPI relocation: the stock image's lowest paddr is `0x97300000`, below
