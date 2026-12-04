@@ -606,6 +606,22 @@ Of the ~81 original ios-sweet kernel patches:
   path does). Every reverse call is logged (handle, method, in/out counts,
   buffer hex) and answered `AEE_EUNSUPPORTED` for now; the log identifies the
   `apps_std` handle and the call sequence before the registry files are served.
+- 0167 tested (slpi7): the DSP opened `fastrpcglink-apps-dsp` at 35.099 s, the
+  SMMU translated stream `0x5a1`, and the attach (process 1), the
+  `adsp_default_listener` open (handle `0xb06cc050`), the registration and
+  `init2` all answered 0. The first `next2` failed at once with `0x80000433`
+  (`AEE_EINVALIDTHREAD`), four times; the listener gave up at 35.114 s and the
+  DSP watchdog still fired 40.0 s after its "up" bit (at 72.129 s), with the
+  same `TMR_CLNT_1`/`dog_virtual_user.c` last words. The attach and listener
+  calls were sent with `pid = 0` (a kernel invoke), but AOSP's listener calls
+  `next2` through the userspace ioctl, so the DSP sees `msg.pid = fl->tgid`.
+  A kernel invoke stays on the FTQ's thread 0, whose requeue path is what
+  returns `AEE_EINVALIDTHREAD` for the blocking listener call. 0167 now sets
+  `fastrpc.pid` to the attach's tgid after the attach, so register/init2/next2
+  carry that process id (the attach itself stays `pid = 0`); it logs each
+  `handle`/`sc` with its pid and tid and, if `next2` still returns
+  `AEE_EINVALIDTHREAD`, retries once with `tid = 0` and then with the kernel's
+  `pid = 0`, `tid = 0`, to tell the two routing rules apart.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

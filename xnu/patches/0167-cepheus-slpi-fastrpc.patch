@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
-index 9a051db..1289ac0 100644
+index 9a051db..f6f0476 100644
 --- a/bsd/dev/hakios.adsp.c
 +++ b/bsd/dev/hakios.adsp.c
 @@ -94,6 +94,7 @@
@@ -79,7 +79,7 @@ index 9a051db..1289ac0 100644
  	if (link_runs) {
  		link_wanted = false;
  		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
-@@ -3278,6 +3297,788 @@ link_stop(void)
+@@ -3278,6 +3297,807 @@ link_stop(void)
  	qrtr_peer = 0;
  }
  
@@ -116,6 +116,7 @@ index 9a051db..1289ac0 100644
 +#define FR_EUNSUPPORTED         20
 +#define FR_EINTERRUPTED         46
 +#define FR_EUNSUPPORTEDAPI      0x6c
++#define FR_EINVALIDTHREAD       ((int)0x80000433)
 +
 +#define FR_SMMU_SCR0            0x000
 +#define FR_SMMU_IDR0            0x020
@@ -204,6 +205,8 @@ index 9a051db..1289ac0 100644
 +	vm_offset_t mem, tables;
 +	uint64_t phys, dsp;
 +	uint64_t seq, pending;
++	uint32_t pid, tid;                  /* (the AP process and thread the DSP sees; 0 is the kernel's) */
++	bool tid_fixed;
 +	volatile bool answered;
 +	volatile int answer;
 +} fastrpc;
@@ -514,13 +517,15 @@ index 9a051db..1289ac0 100644
 +	}
 +	fr_sync(fastrpc.mem, 40 * n + 384, true);
 +	bzero(&msg, sizeof(msg));
-+	msg.tid = (uint32_t)thread_tid(current_thread());
++	msg.pid = fastrpc.pid;
++	msg.tid = fastrpc.tid_fixed ? fastrpc.tid : (uint32_t)thread_tid(current_thread());
 +	msg.header.ctx = ctx;
 +	msg.header.handle = handle;
 +	msg.header.sc = sc;
 +	msg.page.addr = fastrpc.dsp;
 +	msg.page.size = FR_BYTES;
 +	__asm__ volatile ("dmb sy" : : : "memory");
++	printf("adsp: fastrpc: handle %#x sc %#x as pid %u tid %u\n", handle, sc, msg.pid, msg.tid);
 +	if (glink_send(&glink.channel[CHANNEL_FASTRPC], &msg, sizeof(msg)) != 0) {
 +		lck_mtx_lock(&fastrpc_lock);
 +		fastrpc.pending = 0;
@@ -763,6 +768,7 @@ index 9a051db..1289ac0 100644
 +		}
 +	}
 +	printf("adsp: fastrpc: attached\n");
++	fastrpc.pid = tgid;                 /* (the listener is a process, not a kernel invoke: its calls carry the attach's tgid) */
 +	if (!fr_register()) {
 +		printf("adsp: fastrpc: without the registration the DSP's calls will not come; init2 is tried anyway\n");
 +	}
@@ -795,6 +801,19 @@ index 9a051db..1289ac0 100644
 +		}
 +		if (answer == FR_EINTERRUPTED) {
 +			continue;               /* (the same answer is offered again, as AOSP's listener does) */
++		}
++		if (answer == FR_EINVALIDTHREAD && !fastrpc.tid_fixed) {
++			/* (the DSP would not route this thread: try its thread 0 with the same process) */
++			fastrpc.tid = 0;
++			fastrpc.tid_fixed = true;
++			printf("adsp: fastrpc: next2 refused the thread; trying tid 0 as pid %u\n", fastrpc.pid);
++			continue;
++		}
++		if (answer == FR_EINVALIDTHREAD && fastrpc.pid != 0) {
++			/* (nor this process: try the kernel's thread 0, as the attach did) */
++			fastrpc.pid = 0;
++			printf("adsp: fastrpc: next2 refused the process; trying the kernel's thread 0\n");
++			continue;
 +		}
 +		if (answer != 0) {
 +			printf("adsp: fastrpc: next2 returned %#x; it is given back as the call's answer\n", (uint32_t)answer);
@@ -868,7 +887,7 @@ index 9a051db..1289ac0 100644
  /* ---- step 8: GLINK's queues, looked at -------------------------------------------------------------- */
  
  static bool
-@@ -3357,6 +4158,10 @@ step_link(void)
+@@ -3357,6 +4177,10 @@ step_link(void)
  		return false;
  	}
  	thread_deallocate(thread);

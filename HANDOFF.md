@@ -163,21 +163,35 @@ the cause candidate and the next experiment.
   (`dc cvac`/`dc ivac`). Reverse calls are logged and answered
   `AEE_EUNSUPPORTED`; the first run's log will show the `apps_std` handle and the
   call sequence, which is what the file-serving reply is written against.
-- **Next.** Build 0167 via the `xnu` workflow and run `slpi7` (the `slpi6` boot
-  args) for at least 180 s:
+- **0167 tested (slpi7, 2026-12-04).** The DSP opened the channel (ours 4,
+  DSP 3), the SMMU translated stream `0x5a1`, and the attach (process 1), the
+  `adsp_default_listener` open (handle `0xb06cc050`), the registration and
+  `init2` all succeeded. The first `next2` came back immediately with
+  `0x80000433` (`AEE_EINVALIDTHREAD`), four times, and the listener gave up at
+  35.114 s; the DSP watchdog still fired at 72.129 s, 40.0 s after its "up" bit.
+  The calls had been sent with `pid = 0`, i.e. as kernel invokes. AOSP's
+  listener calls `next2` through the userspace ioctl, so the DSP sees the
+  process's tgid; the kernel's thread-0 requeue path is what returns
+  `AEE_EINVALIDTHREAD` for the blocking listener call. The patch now sets the
+  invoke pid to the attach's tgid for register/init2/next2 (the attach itself
+  stays `pid = 0`), logs each `handle`/`sc` with its pid and tid, and retries
+  `next2` once with `tid = 0` and then with the kernel's `pid = 0`, `tid = 0`
+  if the DSP still refuses the thread.
+- **Next.** Build the updated 0167 via the `xnu` workflow and run `slpi8` (the
+  `slpi6` boot args) for at least 180 s:
 
   ```
-  tools/cepheus-run.sh slpi7 -k <kernel> -A work/boot/cepheus-amp.adt -G -s 180 \
+  tools/cepheus-run.sh slpi8 -k <kernel> -A work/boot/cepheus-amp.adt -G -s 180 \
     -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
     -g "adsp:|ssc:|fastrpc"
   ```
 
-  If the listener is what the DSP waits for, it should survive past 101.4 s; the
-  log should show the channel, the attach/register/init2 answers, and at least
-  one `next2` reverse call with its handle/sc and buffer contents. If calls
-  arrive, implement `apps_std` (open/read/close on the registry tree) in the
-  reply path; if the DSP still gives up, the listener's wire format or SMMU
-  mapping is the next thing to check.
+  A successful `next2` blocks (there is no "next2 returned" line) and the DSP
+  should survive past 101.4 s; the log should then show the first reverse
+  call's handle/sc and buffer contents. If `next2` still returns
+  `0x80000433`, the retry lines say whether the pid or the tid is what the DSP
+  rejects. Once calls arrive, implement `apps_std` (open/read/close on the
+  registry tree) in the reply path.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
