@@ -584,6 +584,28 @@ Of the ~81 original ios-sweet kernel patches:
   `qmi_message_get_data`: 7-byte service header + TLVs). The client test decides
   whether a connected AP client unblocks init or whether the registry/FastRPC
   path is required.
+- 0166 tested (slpi6): the Control request to service `0x190` was answered in
+  1 ms (result 0, error 0), but no `0x21`/`0x22` indication followed, and the DSP
+  still gave up at 101.399 s -- 40.0 s after its "up" bit at 61.363 -- with the
+  same `TMR_CLNT_1`/`dog_virtual_user.c` watchdog. A connected QMI client is
+  therefore not what unblocks the sensor process; the registry read through
+  FastRPC is the remaining path.
+- 0167 SLPI FastRPC listener: the sensor core's `sensor_process` reads its
+  registry through `apps_std`, an AP-side service reached by reverse FastRPC.
+  `hakios.adsp.c` now starts a listener thread for the sensor board after GLINK
+  is up: it waits for the DSP to open `fastrpcglink-apps-dsp`, attaches
+  (handle 1, sc `0x10000`, one 4-byte process id), opens
+  `adsp_default_listener` through `apps_remotectl` (`remotectl_open` on
+  handle 0, sc `0x20200`), registers it (method 0), calls `init2` (handle 3,
+  sc `0x03000000`), and loops `next2` (handle 3, sc `0x04020200`) with the
+  previous call's result and output buffers. All arguments live in one
+  physically contiguous 1 MB buffer; the Apps SMMU stream `0x5a1` is matched
+  to a free context with our own 3-level tables at `0x180000000` (or the
+  physical addresses if the stream is already bypass), and the buffers are
+  cleaned/invalidated around each invoke (`dc cvac`/`dc ivac`, as the audio
+  path does). Every reverse call is logged (handle, method, in/out counts,
+  buffer hex) and answered `AEE_EUNSUPPORTED` for now; the log identifies the
+  `apps_std` handle and the call sequence before the registry files are served.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

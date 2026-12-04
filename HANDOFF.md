@@ -144,13 +144,40 @@ the cause candidate and the next experiment.
   QRTR libqmi sends `qmi_message_get_data` (7-byte service header + TLVs), and
   `qmi_message_new_from_data` reads it the same way. The 54-byte protobuf makes a
   70-byte request whose header says 63. (Checked against libqmi before the run.)
-- **Next.** Build 0166 via the `xnu` workflow and run `slpi=1` for at least 120 s
-  (`slpi=1` keeps the DSP up by itself: `last_step = board->steps`, `keep = true`).
-  The DSP must stay up past the old 40 s mark, and the ring should show the Control
-  answer (client ID) and either the SUID report or the sensor core's registry
-  questions. If it still crashes, the next experiment is the FastRPC reverse
-  path: the DSP opens `fastrpcglink-apps-dsp`, and the stock `sscrpcd` serves the
-  registry files over it. A fake event source is a useful diagnostic but not a fix.
+- **0166 tested (slpi6, 2026-12-04).** The Control request was answered by service
+  `0x190` in 1 ms (result 0, error 0), but no Report Small/Large indication
+  (`0x21`/`0x22`) followed, and the DSP still gave up at 101.399 s -- 40.0 s after
+  its "up" bit at 61.363 -- with the identical `TMR_CLNT_1`/`dog_virtual_user.c`
+  watchdog. A connected AP QMI client is therefore not what unblocks init.
+- **Patch 0167 (FastRPC listener).** The sensor core's registry reads are reverse
+  FastRPC calls to the AP's `apps_std`. `hakios.adsp.c` now starts a listener
+  thread for the sensor board once GLINK is up: it waits for the DSP's
+  `fastrpcglink-apps-dsp` channel, attaches (handle 1, sc `0x10000`, one 4-byte
+  process id), opens `adsp_default_listener` through `apps_remotectl`
+  (`remotectl_open` on handle 0, sc `0x20200`), registers it (method 0), calls
+  `init2` (handle 3, sc `0x03000000`), then loops `next2` (handle 3, sc
+  `0x04020200`) with the previous call's result and output buffers. The arguments
+  live in one contiguous 1 MB buffer; the Apps SMMU stream `0x5a1` is matched to
+  a free context with 3-level tables at `0x180000000` (or the physical addresses
+  if the stream is already bypass), and cache maintenance follows the audio path
+  (`dc cvac`/`dc ivac`). Reverse calls are logged and answered
+  `AEE_EUNSUPPORTED`; the first run's log will show the `apps_std` handle and the
+  call sequence, which is what the file-serving reply is written against.
+- **Next.** Build 0167 via the `xnu` workflow and run `slpi7` (the `slpi6` boot
+  args) for at least 180 s:
+
+  ```
+  tools/cepheus-run.sh slpi7 -k <kernel> -A work/boot/cepheus-amp.adt -G -s 180 \
+    -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
+    -g "adsp:|ssc:|fastrpc"
+  ```
+
+  If the listener is what the DSP waits for, it should survive past 101.4 s; the
+  log should show the channel, the attach/register/init2 answers, and at least
+  one `next2` reverse call with its handle/sc and buffer contents. If calls
+  arrive, implement `apps_std` (open/read/close on the registry tree) in the
+  reply path; if the DSP still gives up, the listener's wire format or SMMU
+  mapping is the next thing to check.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps

@@ -1,0 +1,881 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index 9a051db..1289ac0 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -94,6 +94,7 @@
+ #include <mach/mach_types.h>
+ #include <mach/vm_param.h>
+ #include <vm/memory_types.h>
++#include <vm/pmap.h>
+ #include <pexpert/device_tree.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/errno.h>
+@@ -109,6 +110,7 @@
+ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+ extern uint64_t kvtophys(vm_offset_t va);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void loader_return(void);
+ extern kern_return_t thread_terminate(thread_t thread);
+ extern vm_offset_t pe_arm_get_soc_base_phys(void);
+@@ -119,6 +121,7 @@ extern int mdevgetkernelrange(dev_t dev, vm_offset_t *base, uint64_t *size);
+ extern lck_mtx_t hakios_aop_mailbox_lock;
+ extern lck_mtx_t hakios_smem_alloc_lock;
+ extern lck_mtx_t hakios_rsc_lock;            /* RPMh's sequencer, shared with the other DSP's driver */
++extern lck_mtx_t hakios_smmu_lock;           /* the Apps SMMU's match registers and contexts (cepheus_audio_glue.c) */
+ 
+ static LCK_GRP_DECLARE(adsp_lock_group, "hakios-adsp");
+ 
+@@ -140,6 +143,12 @@ extern void loader_log_putc(char c);
+ static LCK_MTX_DECLARE(say_lock, &adsp_lock_group);
+ static bool quiet;
+ 
++/* The sensor core's FastRPC listener (0167; the code is with the steps, below). */
++static void fastrpc_start(void);
++static void fastrpc_stop(void);
++static void fastrpc_smmu_off(void);
++static void fastrpc_input(const uint8_t *data, uint32_t length);
++
+ static void
+ say_line(const char *line, bool aloud)
+ {
+@@ -2056,7 +2065,7 @@ struct glink_packet {
+  * carries APR, the audio services' own protocol (below; Android's apr_tal_rpmsg.c asks for no
+  * particular intents: what the DSP sends there is a few hundred bytes, up to a few kilobytes).
+  */
+-enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNELS };
++enum { CHANNEL_QRTR, CHANNEL_APR, CHANNEL_PMIC, CHANNEL_FASTRPC, CHANNELS };
+ 
+ struct glink_channel {
+ 	const char *name;
+@@ -2094,6 +2103,12 @@ static struct {
+ 		[CHANNEL_APR] = { .name = "apr_audio_svc", .ours = 2, .intents = { { 0x200, 8 }, { 0x1000, 4 }, { 0x2000, 2 } } },
+ 		/* the battery manager's (battmgr below): answers of a few dozen bytes, a name of 128 */
+ 		[CHANNEL_PMIC] = { .name = "PMIC_RTR_ADSP_APPS", .ours = 3, .intents = { { 0x200, 6 }, { 0x1000, 2 }, { 0, 0 } } },
++		/*
++		 * The sensor core's FastRPC: its sensor_process asks this side for its registry (apps_std)
++		 * through the reverse tunnel. The DSP sends only the 16-byte answers of the invokes this
++		 * side makes; the buffers themselves are in the one megabyte mapped behind it.
++		 */
++		[CHANNEL_FASTRPC] = { .name = "fastrpcglink-apps-dsp", .ours = 4, .intents = { { 0x100, 8 }, { 0, 0 }, { 0, 0 } } },
+ 	},
+ };
+ 
+@@ -3225,6 +3240,8 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
+ 				qrtr_input(packet->data, packet->length);
+ 			} else if (from == CHANNEL_PMIC) {
+ 				battmgr_input(packet->data, packet->length);
++			} else if (from == CHANNEL_FASTRPC) {
++				fastrpc_input(packet->data, packet->length);
+ 			} else {
+ 				apr_input(packet->data, packet->length);
+ 			}
+@@ -3240,6 +3257,8 @@ link_stop(void)
+ {
+ 	struct glink_packet *packet;
+ 
++	/* (before the link goes: the listener's thread must not be left waiting for a channel that is being taken down) */
++	fastrpc_stop();
+ 	if (link_runs) {
+ 		link_wanted = false;
+ 		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
+@@ -3278,6 +3297,788 @@ link_stop(void)
+ 	qrtr_peer = 0;
+ }
+ 
++/* ---- FastRPC: the sensor core's listener (0167) ------------------------------------------------------ */
++
++/*
++ * The sensor core's sensor_process reads its registry through apps_std, a service of this side's:
++ * FastRPC calls the DSP makes back into the AP. The DSP's listener ("adsp_default_listener", static
++ * handle 3) hands them over one at a time through next2; this thread is the AP's end of it. It
++ * attaches (handle 1, one process id in a four-byte buffer), opens the listener through remotectl
++ * and registers it, calls init2, and then pulls the calls, logging them and answering
++ * AEE_EUNSUPPORTED until the registry's files are served.
++ *
++ * Every call's arguments live in one physically contiguous megabyte. The DSP reaches it through the
++ * Apps SMMU's stream 0x5a1, as the fastrpc CB's sensor-DSP workaround does: the IOVA window starts at
++ * 0x80000000 + (0x5a1 & 3) << 32 = 0x180000000, and the stream is matched to a context of our own.
++ *
++ * The DSP's writes do not go through our caches (the audio path cleans and invalidates the same way),
++ * so what it reads is cleaned before each invoke and what it wrote is invalidated before it is read.
++ */
++#define FR_IOVA                 0x180000000ull
++#define FR_BYTES                0x100000u
++#define FR_SLOT0                0x400u
++#define FR_SLOT1                0x500u
++#define FR_SLOT2                0x600u
++#define FR_SLOT3                0x700u
++#define FR_PREV                 0x1000u
++#define FR_PREV_BYTES           0x70000u
++#define FR_BUFS                 0x71000u
++#define FR_BUFS_BYTES           (FR_BYTES - FR_BUFS)
++
++#define FR_STREAM               0x5a1u
++
++#define FR_EUNSUPPORTED         20
++#define FR_EINTERRUPTED         46
++#define FR_EUNSUPPORTEDAPI      0x6c
++
++#define FR_SMMU_SCR0            0x000
++#define FR_SMMU_IDR0            0x020
++#define FR_SMMU_IDR1            0x024
++#define FR_SMMU_SGFSR           0x048
++#define FR_SMMU_SMR(n)          (0x800 + 4 * (n))
++#define FR_SMMU_S2CR(n)         (0xc00 + 4 * (n))
++#define FR_SMMU_CBAR(n)         (4 * (n))
++#define FR_SMMU_CBAR_STAGE_1    (1u << 16 | 3u << 8 | 0xfu << 12)
++#define FR_SMMU_CBA2R(n)        (0x800 + 4 * (n))
++#define FR_SMMU_CBA2R_64_BIT    1
++#define FR_SMMU_CB_SCTLR        0x00
++#define FR_SMMU_CB_TCR2         0x10
++#define FR_SMMU_CB_TTBR0        0x20
++#define FR_SMMU_CB_TTBR1        0x28
++#define FR_SMMU_CB_TCR          0x30
++#define FR_SMMU_CB_MAIR0        0x38
++#define FR_SMMU_CB_MAIR1        0x3c
++#define FR_SMMU_CB_FSR          0x58
++#define FR_SMMU_CB_FAR          0x60
++#define FR_SMMU_CB_FSYNR0       0x68
++#define FR_SMMU_CB_TLBIASID     0x610
++#define FR_SMMU_CB_TLBSYNC      0x7f0
++#define FR_SMMU_CB_TLBSTATUS    0x7f4
++#define FR_SMMU_SCTLR_ON        (1u << 0 | 1u << 1 | 1u << 2 | 1u << 5 | 1u << 8 | 1u << 12)
++#define FR_SMMU_TCR_39_BITS     (25u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23)
++#define FR_SMMU_TCR2            (1u | 1u << 4 | 7u << 15)
++#define FR_SMMU_MAIR0           0xf404ff44
++#define FR_SMMU_FSR_ALL         0xc00001fe
++#define FR_SMMU_PTE             (3ull | 1ull << 6 | 2ull << 8 | 1ull << 10 | 1ull << 11)   /* as hakios.wifi.c's */
++
++static struct block fastrpc_smmu = { "apps smmu", 0x15000000, 0x1000 };
++static struct block fastrpc_smmu_second = { "apps smmu, cbar", 0, 0x1000 };
++static struct block fastrpc_smmu_context = { "apps smmu, fastrpc's context", 0, 0x1000 };
++
++struct fr_arg64 {
++	uint64_t pv, len;
++};
++struct fr_invoke_buf {
++	int32_t num, pgidx;
++};
++struct fr_phy_page {
++	uint64_t addr, size;
++};
++struct fr_msg {
++	uint32_t pid, tid;
++	struct {
++		uint64_t ctx;
++		uint32_t handle, sc;
++	} header;
++	struct {
++		uint64_t addr, size;
++	} page;
++};
++struct fr_rsp {
++	uint64_t ctx;
++	int32_t retval;
++};
++struct fr_next_in {
++	uint32_t ctx;
++	int32_t result;
++	uint32_t prevlen, bufslen;
++};
++struct fr_next_out {
++	uint32_t ctx, handle, sc;
++	int32_t req;
++};
++struct fr_get_in {
++	uint32_t ctx;
++	int32_t offset, bufslen;
++};
++struct fr_get_out {
++	int32_t req;
++};
++struct fr_arg {
++	const void *in;
++	void *out;
++	uint32_t len, slot;
++};
++
++static struct {
++	bool started, wanted, runs;
++	bool found, passed, on;
++	uint32_t match, context, pages, page;
++	uint32_t old_smr, old_s2cr, old_sctlr;
++	vm_offset_t mem, tables;
++	uint64_t phys, dsp;
++	uint64_t seq, pending;
++	volatile bool answered;
++	volatile int answer;
++} fastrpc;
++
++/* (the response's fields: written by the link's thread, read by the listener's) */
++static LCK_MTX_DECLARE(fastrpc_lock, &adsp_lock_group);
++
++static uint32_t
++fr_u32(const uint8_t *p)
++{
++	return p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++static void
++fr_put32(uint8_t *p, uint32_t value)
++{
++	p[0] = (uint8_t)value;
++	p[1] = (uint8_t)(value >> 8);
++	p[2] = (uint8_t)(value >> 16);
++	p[3] = (uint8_t)(value >> 24);
++}
++
++/* The DSP reads memory, not our caches; and what it wrote has to be read from memory, not from ours. */
++static void
++fr_sync(vm_offset_t address, uint32_t length, bool clean)
++{
++	vm_offset_t first = address & ~(vm_offset_t)63, end = (address + length + 63) & ~(vm_offset_t)63;
++
++	for (vm_offset_t line = first; line < end; line += 64) {
++		if (clean) {
++			__asm__ volatile ("dc cvac, %0" : : "r" (line));
++		} else {
++			__asm__ volatile ("dc ivac, %0" : : "r" (line));
++		}
++	}
++	__asm__ volatile ("dsb sy");
++}
++
++static void
++fr_hex(const uint8_t *data, uint32_t length)
++{
++	for (uint32_t at = 0; at < length && at < 48; at += 24) {
++		char line[24 * 3 + 1];
++		uint32_t n = length - at < 24 ? length - at : 24;
++		int used = 0;
++
++		for (uint32_t i = 0; i < n; i++) {
++			used += snprintf(line + used, sizeof(line) - (size_t)used, "%s%02x", i ? " " : "", data[at + i]);
++		}
++		printf("adsp: fastrpc:   %s\n", line);
++	}
++}
++
++/* Finds the stream's match register (or a bypass one), and a context of the SMMU's that nobody uses. */
++static bool
++fr_smmu_find(void)
++{
++	bool used[256] = { false };
++	uint32_t scr0, idr0, idr1, matches, contexts;
++
++	need(&fastrpc_smmu);
++	scr0 = rd(fastrpc_smmu.base + FR_SMMU_SCR0);
++	idr0 = rd(fastrpc_smmu.base + FR_SMMU_IDR0);
++	idr1 = rd(fastrpc_smmu.base + FR_SMMU_IDR1);
++	matches = idr0 & 0xff;
++	contexts = idr1 & 0xff;
++	if (scr0 & 1u << 3) {
++		printf("adsp: fastrpc: the SMMU numbers its streams with 16 bits, which this is not written for\n");
++		return false;
++	}
++	fastrpc.page = idr1 >> 31 ? 0x10000 : 0x1000;
++	fastrpc.pages = 2u << (idr1 >> 28 & 7);
++	if (2 * fastrpc.pages * fastrpc.page != 0x100000) {
++		printf("adsp: fastrpc: the SMMU says its contexts are %u pages of %#x bytes, not a megabyte\n", fastrpc.pages,
++		    fastrpc.page);
++		return false;
++	}
++	fastrpc.match = ~0u;
++	for (uint32_t n = 0; n < matches && FR_SMMU_SMR(n) < 0xc00; n++) {
++		uint32_t smr = rd(fastrpc_smmu.base + FR_SMMU_SMR(n));
++		uint32_t s2cr = rd(fastrpc_smmu.base + FR_SMMU_S2CR(n));
++		uint32_t stream = smr & 0x7fff, mask = smr >> 16 & 0x7fff;
++
++		if (smr >> 31) {
++			used[s2cr & 0xff] = true;
++			if (((stream ^ FR_STREAM) & ~mask) == 0) {
++				printf("adsp: fastrpc: match register %u covers stream %#x: smr %#x (stream %#x, mask %#x), s2cr %#x\n",
++				    n, FR_STREAM, smr, stream, mask, s2cr);
++				if ((s2cr >> 16 & 3) == 1) {
++					fastrpc.found = fastrpc.passed = true;
++					return true;
++				}
++				printf("adsp: fastrpc: ... and it is somebody's translation, which is left alone\n");
++				return false;
++			}
++		} else if (fastrpc.match == ~0u) {
++			fastrpc.match = n;
++			fastrpc.old_smr = smr;
++			fastrpc.old_s2cr = s2cr;
++		}
++	}
++	for (fastrpc.context = 0; fastrpc.context < contexts && used[fastrpc.context]; fastrpc.context++) {
++	}
++	if (fastrpc.match == ~0u || fastrpc.context >= contexts) {
++		printf("adsp: fastrpc: the SMMU has no match register or no context left (matches %u, contexts %u)\n", matches,
++		    contexts);
++		return false;
++	}
++	fastrpc_smmu_second.phys = fastrpc_smmu.phys + fastrpc.page;
++	fastrpc_smmu_context.phys = fastrpc_smmu.phys + (fastrpc.pages + fastrpc.context) * fastrpc.page;
++	need(&fastrpc_smmu_second);
++	need(&fastrpc_smmu_context);
++	fastrpc.old_sctlr = rd(fastrpc_smmu_context.base + FR_SMMU_CB_SCTLR);
++	if (fastrpc.old_sctlr & 1) {
++		printf("adsp: fastrpc: context %u is switched on although no stream is sent through it: it is somebody's\n",
++		    fastrpc.context);
++		return false;
++	}
++	printf("adsp: fastrpc: stream %#x is not matched; free: match register %u (smr %#x, s2cr %#x), context %u at %#x\n",
++	    FR_STREAM, fastrpc.match, fastrpc.old_smr, fastrpc.old_s2cr, fastrpc.context, fastrpc_smmu_context.phys);
++	fastrpc.found = true;
++	return true;
++}
++
++/* Our megabyte behind the DSP's addresses from FR_IOVA on, through a context of ours. */
++static bool
++fr_smmu_on(void)
++{
++	uint64_t *root, *second, *third, table_root;
++	uint32_t smr = FR_SMMU_SMR(fastrpc.match), s2cr = FR_SMMU_S2CR(fastrpc.match), sees = 1u << 31 | FR_STREAM;
++
++	if (fastrpc.tables != 0) {
++		bzero((void *)fastrpc.tables, 3 * 4096);
++	} else if (kmem_alloc(kernel_map, &fastrpc.tables, 3 * 4096, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		fastrpc.tables = 0;
++		printf("adsp: fastrpc: no memory for the SMMU's page tables\n");
++		return false;
++	}
++	root = (uint64_t *)fastrpc.tables;
++	second = (uint64_t *)(fastrpc.tables + 4096);
++	third = (uint64_t *)(fastrpc.tables + 8192);
++	root[FR_IOVA >> 30 & 0x1ff] = kvtophys((vm_offset_t)second) | 3;
++	second[FR_IOVA >> 21 & 0x1ff] = kvtophys((vm_offset_t)third) | 3;
++	for (uint32_t page = 0; page < FR_BYTES / 4096; page++) {
++		third[(FR_IOVA >> 12 & 0x1ff) + page] = kvtophys(fastrpc.mem + 4096 * page) | FR_SMMU_PTE;
++	}
++	for (vm_offset_t line = fastrpc.tables; line < fastrpc.tables + 3 * 4096; line += 64) {
++		__asm__ volatile ("dc civac, %0" : : "r" (line));
++	}
++	__asm__ volatile ("dsb sy");
++	table_root = kvtophys(fastrpc.tables) | (uint64_t)fastrpc.context << 48;
++	printf("adsp: fastrpc: the SMMU gets page tables of ours (root %#llx) for %u KB at %#llx, and match register %u sends "
++	    "stream %#x through context %u\n", table_root & ~(0xffffull << 48), FR_BYTES / 1024, FR_IOVA, fastrpc.match,
++	    FR_STREAM, fastrpc.context);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_SCTLR, 0);
++	wr(fastrpc_smmu_second.base + FR_SMMU_CBA2R(fastrpc.context), FR_SMMU_CBA2R_64_BIT);
++	wr(fastrpc_smmu_second.base + FR_SMMU_CBAR(fastrpc.context), FR_SMMU_CBAR_STAGE_1);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_TCR2, FR_SMMU_TCR2);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_TCR, FR_SMMU_TCR_39_BITS);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_TTBR0, (uint32_t)table_root);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_TTBR0 + 4, (uint32_t)(table_root >> 32));
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_TTBR1, 0);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_TTBR1 + 4, 0);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_MAIR0, FR_SMMU_MAIR0);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_MAIR1, 0);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_FSR, FR_SMMU_FSR_ALL);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_TLBIASID, fastrpc.context);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_TLBSYNC, 1);
++	for (unsigned ms = 0; rd(fastrpc_smmu_context.base + FR_SMMU_CB_TLBSTATUS) & 1; ms++) {
++		if (ms == 100) {
++			printf("adsp: fastrpc: the SMMU does not finish forgetting old translations\n");
++			return false;
++		}
++		sleep_ms(1);
++	}
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_SCTLR, FR_SMMU_SCTLR_ON);
++	wr(fastrpc_smmu.base + FR_SMMU_S2CR(fastrpc.match), fastrpc.context);
++	wr(fastrpc_smmu.base + FR_SMMU_SMR(fastrpc.match), sees);
++	if (rd(fastrpc_smmu.base + FR_SMMU_SMR(fastrpc.match)) != sees ||
++	    (rd(fastrpc_smmu.base + FR_SMMU_S2CR(fastrpc.match)) & 0x300ff) != fastrpc.context ||
++	    !(rd(fastrpc_smmu_context.base + FR_SMMU_CB_SCTLR) & 1)) {
++		printf("adsp: fastrpc: THE SMMU DID NOT TAKE THE PAGE TABLES OR THE STREAM\n");
++		return false;
++	}
++	fastrpc.on = true;
++	printf("adsp: fastrpc: stream %#x goes through context %u, with our page tables\n", FR_STREAM, fastrpc.context);
++	return true;
++}
++
++static void
++fastrpc_smmu_off(void)
++{
++	uint32_t fsr, global;
++
++	if (!fastrpc.on) {
++		return;
++	}
++	fsr = rd(fastrpc_smmu_context.base + FR_SMMU_CB_FSR);
++	global = rd(fastrpc_smmu.base + FR_SMMU_SGFSR);
++	if ((fsr & FR_SMMU_FSR_ALL) == 0 && global == 0) {
++		printf("adsp: fastrpc: the SMMU refused the DSP nothing (fsr %#x)\n", fsr);
++	} else {
++		printf("adsp: fastrpc: THE SMMU REFUSED A REQUEST: fsr %#x, far %#llx, syndrome %#x, global %#x\n", fsr,
++		    (unsigned long long)rd(fastrpc_smmu_context.base + FR_SMMU_CB_FAR + 4) << 32 |
++		    rd(fastrpc_smmu_context.base + FR_SMMU_CB_FAR), rd(fastrpc_smmu_context.base + FR_SMMU_CB_FSYNR0), global);
++	}
++	wr(fastrpc_smmu.base + FR_SMMU_SMR(fastrpc.match), fastrpc.old_smr);
++	wr(fastrpc_smmu.base + FR_SMMU_S2CR(fastrpc.match), fastrpc.old_s2cr);
++	wr(fastrpc_smmu_context.base + FR_SMMU_CB_SCTLR, fastrpc.old_sctlr);
++	fastrpc.on = false;
++}
++
++static bool
++fastrpc_memory(void)
++{
++	ppnum_t page;
++
++	if (fastrpc.mem != 0) {
++		return true;
++	}
++	if (kmem_alloc_contig(kernel_map, &fastrpc.mem, FR_BYTES, PAGE_MASK, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		fastrpc.mem = 0;
++		printf("adsp: fastrpc: no contiguous megabyte for the DSP's arguments\n");
++		return false;
++	}
++	page = pmap_find_phys(kernel_pmap, (addr64_t)fastrpc.mem);
++	if (page == 0) {
++		kmem_free(kernel_map, fastrpc.mem, FR_BYTES);
++		fastrpc.mem = 0;
++		printf("adsp: fastrpc: the megabyte has no physical address\n");
++		return false;
++	}
++	fastrpc.phys = (uint64_t)page << PAGE_SHIFT;
++	return true;
++}
++
++static bool
++fastrpc_setup(void)
++{
++	bool ok;
++
++	if (!fastrpc_memory()) {
++		return false;
++	}
++	if (!fastrpc.found) {
++		lck_mtx_lock(&hakios_smmu_lock);
++		ok = fr_smmu_find();
++		if (ok && !fastrpc.passed) {
++			ok = fr_smmu_on();
++		}
++		lck_mtx_unlock(&hakios_smmu_lock);
++		if (!ok) {
++			return false;
++		}
++	}
++	fastrpc.dsp = fastrpc.passed ? fastrpc.phys : FR_IOVA;
++	printf("adsp: fastrpc: the arguments are at %#llx (physical %#llx, %s)\n", (unsigned long long)fastrpc.dsp,
++	    (unsigned long long)fastrpc.phys, fastrpc.passed ? "the stream passes physical addresses through" :
++	    "the stream is translated");
++	return true;
++}
++
++/* Fills the invoke's metadata; the page the DSP maps is the whole megabyte. */
++static void
++fr_metadata(const struct fr_arg *args, uint32_t n)
++{
++	uint8_t *base = (uint8_t *)fastrpc.mem;
++	struct fr_arg64 *rpra = (struct fr_arg64 *)base;
++	struct fr_invoke_buf *list = (struct fr_invoke_buf *)(rpra + n);
++	struct fr_phy_page *pages = (struct fr_phy_page *)(list + n);
++	uint32_t end = (uint32_t)((uint8_t *)(pages + n) - base) + 16 * 8 + 64 * 4;
++
++	bzero(base, end);
++	for (uint32_t i = 0; i < n; i++) {
++		rpra[i].pv = fastrpc.dsp + args[i].slot;                /* (a token: its low 12 bits are the offset in the page) */
++		rpra[i].len = args[i].len;
++		list[i].num = args[i].len != 0;
++		list[i].pgidx = (int32_t)i;
++		pages[i].addr = fastrpc.dsp + (args[i].slot & ~0xfffull);       /* (the page, as the DSP maps it) */
++		pages[i].size = args[i].len != 0 ?
++		    ((uint64_t)args[i].len + PAGE_SIZE - 1 & ~(uint64_t)(PAGE_SIZE - 1)) : 0;
++		if (args[i].in != NULL && args[i].in != base + args[i].slot && args[i].len != 0) {
++			memcpy(base + args[i].slot, args[i].in, args[i].len);
++		}
++	}
++}
++
++static int
++fr_invoke(uint32_t handle, uint32_t sc, struct fr_arg *args, uint32_t n, uint32_t timeout_ms, int *answer)
++{
++	struct fr_msg msg;
++	uint64_t ctx, deadline;
++	bool got = false;
++
++	fastrpc.seq = fastrpc.seq % 127 + 1;
++	ctx = fastrpc.seq << 4;
++	lck_mtx_lock(&fastrpc_lock);
++	fastrpc.pending = ctx;
++	fastrpc.answered = false;
++	lck_mtx_unlock(&fastrpc_lock);
++	fr_metadata(args, n);
++	for (uint32_t i = 0; i < n; i++) {
++		if (args[i].in != NULL && args[i].len != 0) {
++			fr_sync((vm_offset_t)fastrpc.mem + args[i].slot, args[i].len, true);
++		}
++	}
++	fr_sync(fastrpc.mem, 40 * n + 384, true);
++	bzero(&msg, sizeof(msg));
++	msg.tid = (uint32_t)thread_tid(current_thread());
++	msg.header.ctx = ctx;
++	msg.header.handle = handle;
++	msg.header.sc = sc;
++	msg.page.addr = fastrpc.dsp;
++	msg.page.size = FR_BYTES;
++	__asm__ volatile ("dmb sy" : : : "memory");
++	if (glink_send(&glink.channel[CHANNEL_FASTRPC], &msg, sizeof(msg)) != 0) {
++		lck_mtx_lock(&fastrpc_lock);
++		fastrpc.pending = 0;
++		lck_mtx_unlock(&fastrpc_lock);
++		printf("adsp: fastrpc: the invoke (handle %#x, sc %#x) did not go\n", handle, sc);
++		return -1;
++	}
++	deadline = now_us() + (uint64_t)timeout_ms * 1000;
++	lck_mtx_lock(&fastrpc_lock);
++	for (;;) {
++		if (fastrpc.answered) {
++			*answer = fastrpc.answer;
++			got = true;
++			break;
++		}
++		if (!fastrpc.wanted) {
++			break;
++		}
++		uint64_t now = now_us();
++		if (now >= deadline) {
++			break;
++		}
++		/* (a real sleep: the next2 call waits for the DSP's call, which can be a long time) */
++		struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
++		if (deadline - now < 100 * 1000ull) {
++			ts.tv_nsec = (long)(deadline - now) * NSEC_PER_USEC;
++		}
++		(void)msleep((void *)&fastrpc.answered, &fastrpc_lock, PZERO, "fastrpc", &ts);
++	}
++	fastrpc.pending = 0;
++	lck_mtx_unlock(&fastrpc_lock);
++	if (got) {
++		__asm__ volatile ("dmb sy" : : : "memory");
++		for (uint32_t i = 0; i < n; i++) {
++			if (args[i].out != NULL && args[i].len != 0) {
++				fr_sync((vm_offset_t)fastrpc.mem + args[i].slot, args[i].len, false);
++				memcpy(args[i].out, (uint8_t *)fastrpc.mem + args[i].slot, args[i].len);
++			}
++		}
++		return 0;
++	}
++	if (fastrpc.wanted) {
++		printf("adsp: fastrpc: NO ANSWER to handle %#x sc %#x after %u ms\n", handle, sc, timeout_ms);
++	} else {
++		printf("adsp: fastrpc: stopping; handle %#x sc %#x is left unanswered\n", handle, sc);
++	}
++	return -1;
++}
++
++static void
++fastrpc_input(const uint8_t *data, uint32_t length)
++{
++	struct fr_rsp rsp;
++	uint64_t waiting;
++
++	if (length < sizeof(rsp)) {
++		printf("adsp: fastrpc: %u bytes from the DSP: too short for a response\n", length);
++		fr_hex(data, length);
++		return;
++	}
++	memcpy(&rsp, data, sizeof(rsp));
++	lck_mtx_lock(&fastrpc_lock);
++	waiting = fastrpc.pending;
++	if (waiting != 0 && (rsp.ctx & ~3ull) == (waiting & ~3ull)) {
++		fastrpc.answer = rsp.retval;
++		fastrpc.answered = true;
++		wakeup((void *)&fastrpc.answered);
++		lck_mtx_unlock(&fastrpc_lock);
++		return;
++	}
++	lck_mtx_unlock(&fastrpc_lock);
++	printf("adsp: fastrpc: a response for context %#llx (retval %d): not one of ours (waiting for %#llx)\n",
++	    (unsigned long long)rsp.ctx, rsp.retval, (unsigned long long)waiting);
++}
++
++/* Logs one reverse call's scalars and its serialized buffers. */
++static bool
++fr_log_call(uint32_t handle, uint32_t sc, const uint8_t *data, uint32_t length)
++{
++	uint32_t in = sc >> 16 & 0xff, out = sc >> 8 & 0xff, method = sc >> 24 & 0x1f, at = 0;
++
++	printf("adsp: fastrpc: the DSP calls handle %#x, method %u (sc %#x: %u in, %u out, %u handles), %u bytes\n", handle,
++	    method, sc, in, out, (sc >> 4 & 0xf) + (sc & 0xf), length);
++	for (uint32_t i = 0; i < in; i++) {
++		uint32_t len;
++
++		if (at + 4 > length) {
++			printf("adsp: fastrpc:   input %u is cut off\n", i);
++			return false;
++		}
++		len = fr_u32(data + at);
++		at += 4;
++		if (len != 0) {
++			at = (at + 7) & ~7u;
++			if (at + len > length) {
++				printf("adsp: fastrpc:   input %u: %u bytes, more than the %u sent\n", i, len, length);
++				return false;
++			}
++			printf("adsp: fastrpc:   input %u: %u bytes\n", i, len);
++			fr_hex(data + at, len);
++			at += len;
++		} else {
++			printf("adsp: fastrpc:   input %u: empty\n", i);
++		}
++	}
++	for (uint32_t i = 0; i < out; i++) {
++		if (at + 4 > length) {
++			printf("adsp: fastrpc:   output %u is cut off\n", i);
++			return false;
++		}
++		printf("adsp: fastrpc:   output %u: %u bytes\n", i, fr_u32(data + at));
++		at += 4;
++	}
++	return true;
++}
++
++/*
++ * The previous call's answer: its output buffers, serialized with their lengths (pack_out_bufs). Kept for the calls
++ * that will be served; today every call is answered AEE_EUNSUPPORTED and no output buffers go back (as AOSP's
++ * listener does for an answer that failed).
++ */
++static uint32_t __unused
++fr_reply(uint8_t *out, uint32_t outlen, uint32_t sc, const uint8_t *data, uint32_t length)
++{
++	uint32_t in = sc >> 16 & 0xff, n = sc >> 8 & 0xff, at = 0, used = 0;
++
++	for (uint32_t i = 0; i < in; i++) {
++		uint32_t len;
++
++		if (at + 4 > length) {
++			return 0;
++		}
++		len = fr_u32(data + at);
++		at += 4;
++		if (len != 0) {
++			at = (at + 7) & ~7u;
++			if (at + len > length) {
++				return 0;
++			}
++			at += len;
++		}
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		uint32_t len;
++
++		if (at + 4 > length || used + 4 > outlen) {
++			return 0;
++		}
++		len = fr_u32(data + at);
++		at += 4;
++		fr_put32(out + used, len);
++		used += 4;
++		if (len != 0) {
++			used = (used + 7) & ~7u;
++			if (used + len > outlen) {
++				return 0;
++			}
++			bzero(out + used, len);
++			used += len;
++		}
++	}
++	return used;
++}
++
++/* Opens the DSP's listener through remotectl (handle 0, method 0) and registers it (method 0 on its handle). */
++static bool
++fr_register(void)
++{
++	static const char name[] = "adsp_default_listener";
++	struct {
++		uint32_t namelen, dlerrorlen;
++	} prim;
++	struct {
++		int32_t handle, error;
++	} opened;
++	char dlerror[64];
++	struct fr_arg args[4];
++	int answer;
++
++	prim.namelen = sizeof(name);
++	prim.dlerrorlen = sizeof(dlerror);
++	bzero(&opened, sizeof(opened));
++	bzero(dlerror, sizeof(dlerror));
++	args[0] = (struct fr_arg){ &prim, NULL, sizeof(prim), FR_SLOT0 };
++	args[1] = (struct fr_arg){ name, NULL, sizeof(name), FR_SLOT1 };
++	args[2] = (struct fr_arg){ NULL, &opened, sizeof(opened), FR_SLOT2 };
++	args[3] = (struct fr_arg){ NULL, dlerror, sizeof(dlerror), FR_SLOT3 };
++	if (fr_invoke(0, 0x00020200, args, 4, 10000, &answer) != 0) {
++		printf("adsp: fastrpc: opening \"%s\" did not answer\n", name);
++		return false;
++	}
++	if (answer != 0 || opened.error != 0) {
++		printf("adsp: fastrpc: \"%s\" did not open (retval %#x, error %#x, \"%s\")\n", name, (uint32_t)answer, (uint32_t)opened.error,
++		    dlerror);
++		return false;
++	}
++	printf("adsp: fastrpc: \"%s\" opened: handle %#x; registering it\n", name, (uint32_t)opened.handle);
++	if (fr_invoke((uint32_t)opened.handle, 0, NULL, 0, 10000, &answer) != 0 || answer != 0) {
++		printf("adsp: fastrpc: the listener's registration failed (retval %#x)\n", (uint32_t)answer);
++		return false;
++	}
++	printf("adsp: fastrpc: the listener is registered\n");
++	return true;
++}
++
++static void
++fastrpc_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	uint8_t *prev;
++	uint32_t tgid = 1, prev_ctx = 0, prev_len = 0;
++	unsigned fails = 0;
++	int prev_result = -1, answer = 0;
++
++	if (!fastrpc_setup()) {
++		goto out;
++	}
++	prev = (uint8_t *)(fastrpc.mem + FR_PREV);
++	for (unsigned ms = 0; ms < 180000 && fastrpc.wanted && !glink.channel[CHANNEL_FASTRPC].open; ms += 100) {
++		struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
++
++		lck_mtx_lock(&fastrpc_lock);
++		(void)msleep((void *)&fastrpc.answered, &fastrpc_lock, PZERO, "fastrpcch", &ts);
++		lck_mtx_unlock(&fastrpc_lock);
++	}
++	if (!fastrpc.wanted) {
++		goto out;
++	}
++	if (!glink.channel[CHANNEL_FASTRPC].open) {
++		printf("adsp: fastrpc: THE DSP NEVER OPENED \"fastrpcglink-apps-dsp\"\n");
++		goto out;
++	}
++	printf("adsp: fastrpc: the channel is open; attaching (handle 1, process %u)\n", tgid);
++	{
++		struct fr_arg args[1] = { { &tgid, NULL, sizeof(tgid), FR_SLOT0 } };
++
++		if (fr_invoke(1, 0x00010000, args, 1, 15000, &answer) != 0 || answer != 0) {
++			printf("adsp: fastrpc: the attach %s (retval %d)\n", answer != 0 ? "was refused" : "did not answer",
++			    answer);
++			goto out;
++		}
++	}
++	printf("adsp: fastrpc: attached\n");
++	if (!fr_register()) {
++		printf("adsp: fastrpc: without the registration the DSP's calls will not come; init2 is tried anyway\n");
++	}
++	printf("adsp: fastrpc: init2 (handle 3)\n");
++	if (fr_invoke(3, 0x03000000, NULL, 0, 10000, &answer) != 0 || answer != 0) {
++		printf("adsp: fastrpc: init2 %s (retval %#x)%s\n", answer != 0 ? "failed" : "did not answer", (uint32_t)answer,
++		    answer == FR_EUNSUPPORTEDAPI ? ": this listener has no init2; its first protocol is not written here" : "");
++		goto out;
++	}
++	printf("adsp: fastrpc: init2 done; pulling the DSP's calls\n");
++	for (;;) {
++		struct fr_next_in nin;
++		struct fr_next_out nout;
++		struct fr_arg args[4];
++		uint32_t inlen;
++
++		if (!fastrpc.wanted) {
++			break;
++		}
++		nin.ctx = prev_ctx;
++		nin.result = prev_result;
++		nin.prevlen = prev_len;
++		nin.bufslen = FR_BUFS_BYTES;
++		args[0] = (struct fr_arg){ &nin, NULL, sizeof(nin), FR_SLOT0 };
++		args[1] = (struct fr_arg){ prev, NULL, prev_len, FR_PREV };
++		args[2] = (struct fr_arg){ NULL, &nout, sizeof(nout), FR_SLOT2 };
++		args[3] = (struct fr_arg){ NULL, NULL, FR_BUFS_BYTES, FR_BUFS };
++		if (fr_invoke(3, 0x04020200, args, 4, 3600000, &answer) != 0) {
++			break;
++		}
++		if (answer == FR_EINTERRUPTED) {
++			continue;               /* (the same answer is offered again, as AOSP's listener does) */
++		}
++		if (answer != 0) {
++			printf("adsp: fastrpc: next2 returned %#x; it is given back as the call's answer\n", (uint32_t)answer);
++			prev_result = answer;
++			prev_len = 0;
++			if (++fails >= 4) {
++				printf("adsp: fastrpc: next2 has failed four times in a row: the listener is given up\n");
++				break;
++			}
++			continue;
++		}
++		fails = 0;
++		inlen = nout.req < 0 ? 0 : (uint32_t)nout.req;
++		if (inlen > FR_BUFS_BYTES) {
++			printf("adsp: fastrpc: the DSP's call needs %u bytes, more than the %u of the buffer\n", inlen,
++			    FR_BUFS_BYTES);
++			prev_ctx = nout.ctx;
++			prev_result = FR_EUNSUPPORTED;
++			prev_len = 0;
++			continue;
++		}
++		if (inlen != 0) {
++			fr_sync(fastrpc.mem + FR_BUFS, inlen, false);
++		}
++		prev_ctx = nout.ctx;
++		prev_result = FR_EUNSUPPORTED;
++		prev_len = 0;                   /* (as AOSP's listener: an answer that failed has no output buffers) */
++		fr_log_call(nout.handle, nout.sc, (const uint8_t *)(fastrpc.mem + FR_BUFS), inlen);
++	}
++out:
++	fastrpc.runs = false;
++	thread_terminate(current_thread());
++}
++
++static void
++fastrpc_start(void)
++{
++	thread_t thread;
++
++	if (fastrpc.started || !board->sensors_only) {
++		return;
++	}
++	fastrpc.started = fastrpc.wanted = fastrpc.runs = true;
++	if (kernel_thread_start(fastrpc_thread, NULL, &thread) != KERN_SUCCESS) {
++		fastrpc.started = fastrpc.wanted = fastrpc.runs = false;
++		printf("adsp: fastrpc: no thread\n");
++		return;
++	}
++	thread_deallocate(thread);
++	printf("adsp: fastrpc: a thread waits for \"fastrpcglink-apps-dsp\"\n");
++}
++
++static void
++fastrpc_stop(void)
++{
++	if (!fastrpc.started) {
++		return;
++	}
++	fastrpc.wanted = false;
++	wakeup((void *)&fastrpc.answered);
++	for (unsigned ms = 0; ms < 6000 && fastrpc.runs; ms++) {
++		sleep_ms(1);
++	}
++	lck_mtx_lock(&hakios_smmu_lock);
++	fastrpc_smmu_off();
++	lck_mtx_unlock(&hakios_smmu_lock);
++	fastrpc.started = false;
++	printf("adsp: fastrpc: %s\n", fastrpc.runs ? "THE THREAD DOES NOT END" : "stopped");
++}
++
+ /* ---- step 8: GLINK's queues, looked at -------------------------------------------------------------- */
+ 
+ static bool
+@@ -3357,6 +4158,10 @@ step_link(void)
+ 		return false;
+ 	}
+ 	thread_deallocate(thread);
++	if (board->sensors_only) {
++		/* (started here, not after QRTR's hello: the sensor core opens its FastRPC channel early, and the listener must be there) */
++		fastrpc_start();
++	}
+ 	for (unsigned ms = 0; ms < 5000 && !glink.channel[CHANNEL_QRTR].open && !glink.broken; ms++) {
+ 		sleep_ms(1);
+ 	}
