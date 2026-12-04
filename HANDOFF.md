@@ -177,21 +177,62 @@ the cause candidate and the next experiment.
   stays `pid = 0`), logs each `handle`/`sc` with its pid and tid, and retries
   `next2` once with `tid = 0` and then with the kernel's `pid = 0`, `tid = 0`
   if the DSP still refuses the thread.
-- **Next.** Build the updated 0167 via the `xnu` workflow and run `slpi8` (the
-  `slpi6` boot args) for at least 180 s:
+- **0167 tested (slpi8, 2026-12-04).** The cold run (kernel SHA-256
+  `9e0542893e56d3a6bf019116a2f935200d2068e4a6214541f4ff0ad55f105695`) brought
+  the DSP up at 69.000 s and the GLINK channel at 72.003 s. The attach (handle
+  1, process 1) went out as `pid 0 tid 422`; the `adsp_default_listener` open
+  (handle `0xb06cf370`), `init2` (handle 3, sc `0x3000000`) and `next2`
+  (handle 3, sc `0x4020200`) all went out as `pid 1 tid 422`, and `next2`
+  blocked. The first reverse call (74.009 s) was handle 0, method 0, sc
+  `0x20200` (2 in, 2 out): `09 00 00 00 ff 00 00 00` plus `"apps_std\0"`,
+  i.e. `remotectl_open("apps_std")`; the second (74.011 s) was handle
+  `0xffffffff`, method 19, sc `0x13050100` (5 in, 1 out), i.e.
+  `fopen_with_env("ADSP_LIBRARY_PATH", ";", "./lowi//lowi_lp.conf", "r")`.
+  Both were answered `AEE_EUNSUPPORTED`, and `next2` re-blocked at 74.012 s.
+  The QMI SSC service `0x190` answered in 2 ms at 77.692 s, but the DSP still
+  watchdogged at 109.036 s (40 s after up) with `slave-kernel = 0x7` and the
+  same `TMR_CLNT_1`/`dog_virtual_user.c` last words. The pid/tid routing is
+  solved; the missing service is `apps_std`.
+- **Patch 0167 (apps_std file server).** `hakios_files.h` embeds the phone's
+  sensor files: the 171 files of `/persist/sensors/registry/registry`, the 43
+  files of `/vendor/etc/sensors/config`, `/persist/sensors/registry`'s
+  `sns_reg_version`, `sns_reg_ctrl`, `file1` and `file2`, the six
+  `/sys/devices/soc0` values the parser reads (`hw_platform`,
+  `platform_subtype`, `platform_subtype_id`, `platform_version`, `soc_id`,
+  `revision`), `hals.conf`, `lowi.conf`, and the `lowi_lp.conf` alias (228
+  entries, 150,180 bytes; the generated header is 930,464 bytes). The
+  registry's `sns_reg_config` JSON and the vendor's version=5 `sns_reg_config`
+  share a basename; `fr_find` serves the vendor copy for
+  `/vendor/etc/sensors/` paths and the registry copy otherwise.
+  `lowi_lp.conf`, which the DSP asks for, is served the stock `lowi.conf`
+  (`LOWI_USE_LOWI_LP = 0`). The reply path
+  serves `remotectl_open("apps_std")` (handle `0x100`), `fopen`/
+  `fopen_with_env`, `fread`, `fclose`, `fseek`, `stat`, `fileExists`,
+  `opendir`, `readdir` and `closedir`, matching files by basename; unknown
+  names return `AEE_EFOPEN`, only the vendor config dir (43 files) and the
+  registry dir (171, under either `/persist` or `/mnt/vendor`) are enumerable
+  (`/persist/sensors/registry/config` is rejected so the parser falls back to
+  the vendor dir), and the DSP's `print_string` goes to the kernel log. Output
+  blobs are built in the previous-answer buffer at `FR_PREV` (0x70000 bytes),
+  not in the input buffer; a nonzero answer sends `prev_len = 0`, as AOSP's
+  listener does. A host-side test round-trips a registry file, the
+  `lowi_lp.conf` alias, `stat`, `fseek`, both `sns_reg_config` paths, the
+  version/control metadata, the `hw_platform` sysfs value, and all 171
+  registry and 43 config directory entries (including the `/mnt/vendor`
+  registry path).
+- **Next.** Build the updated 0167 via the `xnu` workflow and run `slpi9` (the
+  `slpi8` boot args) for at least 180 s:
 
   ```
-  tools/cepheus-run.sh slpi8 -k <kernel> -A work/boot/cepheus-amp.adt -G -s 180 \
+  tools/cepheus-run.sh slpi9 -k <kernel> -A work/boot/cepheus-amp.adt -G -s 180 \
     -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
     -g "adsp:|ssc:|fastrpc"
   ```
 
-  A successful `next2` blocks (there is no "next2 returned" line) and the DSP
-  should survive past 101.4 s; the log should then show the first reverse
-  call's handle/sc and buffer contents. If `next2` still returns
-  `0x80000433`, the retry lines say whether the pid or the tid is what the DSP
-  rejects. Once calls arrive, implement `apps_std` (open/read/close on the
-  registry tree) in the reply path.
+  `next2` should block again, the `apps_std` calls should answer 0 and carry
+  the file data, and the DSP should survive past 109 s. The log names any
+  further service or file it asks for. If it still watchdoggs, the next
+  suspect is the sensor attributes/IOHIDEvent feeding, not the registry.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
