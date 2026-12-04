@@ -262,20 +262,40 @@ the cause candidate and the next experiment.
   passes (the lowi path returns `EFOPEN`, `hals.conf` still opens, and the
   registry/stat/readdir cases are unchanged). Patch SHA-256
   `5e12a058cd4a6d9e66158f9925a766b9d256552735c4232589e3ce99aee7e540`.
-- **Next.** Rebuild 0167 and cold-run `slpi11` for at least 240 s:
+- **0167 tested (slpi11, 2026-12-05).** The cold run (kernel SHA-256
+  `50b3ef9e3efbbc7c1ff21415ae7377aa71527d9895898739280964ecf1a39cae`)
+  brought the DSP up at 38.473 s. The listener answered
+  `fopen_with_env("./lowi//lowi_lp.conf")` with `EFOPEN` at 43.484 s, and the
+  DSP made no further FastRPC or QRTR calls: no registry read, no watchdog
+  message beyond the same one. It gave up at 78.509 s, 40.0 s after "up",
+  with `slave-kernel = 0x7` and `TMR_CLNT_1:0x83:dog_virtual_user.c:240:
+  USER-`. Skipping the Lowi config therefore does not unblock init; the
+  Lowi file thread's error path stalls the same way the successful read did.
+- **Lowi simulation (committed `6cd7e7e`).** The firmware's `LOWIConfig`
+  parser (`lowi_config.cpp`) reads `LOWI_SIMULATION_ENABLED` and stores it in
+  the config object; the stock `lowi_lp.conf` does not set it, so Lowi uses
+  the WLS-backed driver and waits for the AP's WLAN service. The firmware
+  also carries `LOWIFakeWifiDriver` (`LOWI_FAKE`), selected by that flag.
+  `fr_find` serves `lowi.conf`/`lowi_lp.conf` again, and the embedded config
+  replaces its `# LOWI Config file - default` comment line with
+  `LOWI_SIMULATION_ENABLED = 1` (29 bytes for 29, so the file stays 882
+  bytes). The host test opens and reads all 882 bytes and finds the key;
+  the registry/stat/readdir cases are unchanged. Patch SHA-256
+  `716c3175bc1b1a1df6f5e9a6e98ca3c194a23ce23ba1c0f5668c64d56a32814b`.
+- **Next.** Rebuild 0167 and cold-run `slpi12` for at least 240 s:
 
   ```
-  tools/cepheus-run.sh slpi11 -k work/boot/kernel-sensors/kernel.development.sweet \
+  tools/cepheus-run.sh slpi12 -k work/boot/kernel-sensors/kernel.development.sweet \
     -A work/boot/cepheus-amp.adt -G -s 240 \
     -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
     -g "adsp:|ssc:|fastrpc"
   ```
 
-  Expect `fopen_with_env(lowi_lp.conf)` to answer `EFOPEN`, then the DSP to
-  ask for registry/config files (the `adsp:` log will name them) and to
-  survive past 40 s after "up". If it still watchdoggs without a further
-  FastRPC call, the Lowi service is not the only waiter; the next suspect is
-  the SSC sensor attributes/IOHIDEvent feeding.
+  Expect `fopen_with_env(lowi_lp.conf)` to return a handle, `fread` to return
+  882 bytes with the key, and the DSP to start Lowi with the fake driver and
+  then ask for the registry/config files. If it still watchdoggs without a
+  further FastRPC call, Lowi is not the blocker; the next suspect is the
+  sensor_process's QMI/attributes initialization.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
