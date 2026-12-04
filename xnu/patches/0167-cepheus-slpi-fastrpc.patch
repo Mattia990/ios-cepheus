@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
-index 9a051db..f52b348 100644
+index 9a051db..73e9eb8 100644
 --- a/bsd/dev/hakios.adsp.c
 +++ b/bsd/dev/hakios.adsp.c
 @@ -94,6 +94,7 @@
@@ -79,7 +79,7 @@ index 9a051db..f52b348 100644
  	if (link_runs) {
  		link_wanted = false;
  		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
-@@ -3278,6 +3297,1340 @@ link_stop(void)
+@@ -3278,6 +3297,1345 @@ link_stop(void)
  	qrtr_peer = 0;
  }
  
@@ -709,6 +709,11 @@ index 9a051db..f52b348 100644
 +	const struct fr_file *fallback = NULL;
 +	bool vendor = strnstr(path, "/vendor/etc/sensors/", strlen(path)) != NULL;
 +
++	/* (the sensor core's Lowi service waits for the AP's WLS service; its config is not
++	 * needed by the registry, and the gts6l port's file server does not serve it either) */
++	if (strcmp(base, "lowi.conf") == 0 || strcmp(base, "lowi_lp.conf") == 0) {
++		return NULL;
++	}
 +	for (uint32_t i = 0; i < FR_NFILES; i++) {
 +		if (strcmp(fr_files[i].name, base) != 0) {
 +			continue;
@@ -1420,7 +1425,7 @@ index 9a051db..f52b348 100644
  /* ---- step 8: GLINK's queues, looked at -------------------------------------------------------------- */
  
  static bool
-@@ -3357,6 +4710,10 @@ step_link(void)
+@@ -3357,6 +4715,10 @@ step_link(void)
  		return false;
  	}
  	thread_deallocate(thread);
