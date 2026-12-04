@@ -1,6 +1,6 @@
 # Handoff: iOS on Xiaomi Mi 9 (cepheus)
 
-Last updated **2026-12-03** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
+Last updated **2026-12-04** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
 (hardware facts, test loop, bootloader rules).
 
 ## Start here (next session)
@@ -220,19 +220,40 @@ the cause candidate and the next experiment.
   version/control metadata, the `hw_platform` sysfs value, and all 171
   registry and 43 config directory entries (including the `/mnt/vendor`
   registry path).
-- **Next.** Build the updated 0167 via the `xnu` workflow and run `slpi9` (the
-  `slpi8` boot args) for at least 180 s:
+- **0167 tested (slpi9, 2026-12-04).** The cold run (kernel SHA-256
+  `a8cc95d24a437ad15a581dbc2380d17fa23558bda0debef68f24d61d3c7023df`)
+  brought the DSP up at 207.524 s; GLINK and FastRPC were up at 210.6 s. The
+  reverse calls came at 212.5 s: `remotectl_open("apps_std")` was answered
+  handle `0x100`, `fopen_with_env("./lowi//lowi_lp.conf")` fd 1, and then
+  `fread` (handle `0x100`, method 4, sc `0x4010200`, 1 in/2 out, 24 bytes;
+  input fd 1, length 512). `next2` was invoked at 212.538 s and never
+  returned; the DSP watchdogged at 247.561 s, 40.0 s after "up", with the
+  same `TMR_CLNT_1`/`dog_virtual_user.c` message and `slave-kernel = 0x7`.
+  Cause: the reply wrote the 8-byte scalar block (`bytesRead`, `bEOF`) to
+  outbuf 1 and the file data to outbuf 0. AOSP's `apps_std_skel.c`
+  (`_skel_method_20`) reads outbuf 0 as the 8-byte scalar block and outbuf 1
+  as the data buffer; the DSP blocked in `fread` and never called `next2`
+  again.
+- **0167 fread fix (committed `fb374a0`).** The reply now writes `bytesRead`
+  and `bEOF` to outbuf 0 and the data to outbuf 1, caps the read to
+  `sizes[1]`, and logs `adsp: fastrpc: fread <handle>: <bytes> of <len> bytes,
+  eof <n>`. The host test passes (`fread` 130 bytes, eof 1; the
+  `lowi_lp.conf` split; `stat`, `fseek`, both `sns_reg_config` paths, and the
+  171/43 directory entries). Patch SHA-256
+  `2b5b7d099b3150e47d342e6c5ae94b3b4741186e8b5ce6a3f958446061e75c09`.
+- **Next.** Rebuild 0167 and cold-run `slpi10` for at least 240 s:
 
   ```
-  tools/cepheus-run.sh slpi9 -k <kernel> -A work/boot/cepheus-amp.adt -G -s 180 \
+  tools/cepheus-run.sh slpi10 -k work/boot/kernel-sensors/kernel.development.sweet \
+    -A work/boot/cepheus-amp.adt -G -s 240 \
     -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
     -g "adsp:|ssc:|fastrpc"
   ```
 
-  `next2` should block again, the `apps_std` calls should answer 0 and carry
-  the file data, and the DSP should survive past 109 s. The log names any
-  further service or file it asks for. If it still watchdoggs, the next
-  suspect is the sensor attributes/IOHIDEvent feeding, not the registry.
+  Expect `fread 0x1: 512 of 512 bytes, eof 0`, then `fread 0x1: 370 of 512
+  bytes, eof 1`, `next2` re-blocked, and no watchdog past 40 s after "up". If
+  it still watchdoggs, the next suspect is the sensor attributes/IOHIDEvent
+  feeding, not the registry.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
