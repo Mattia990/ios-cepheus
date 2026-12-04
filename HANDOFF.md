@@ -241,19 +241,41 @@ the cause candidate and the next experiment.
   `lowi_lp.conf` split; `stat`, `fseek`, both `sns_reg_config` paths, and the
   171/43 directory entries). Patch SHA-256
   `2b5b7d099b3150e47d342e6c5ae94b3b4741186e8b5ce6a3f958446061e75c09`.
-- **Next.** Rebuild 0167 and cold-run `slpi10` for at least 240 s:
+- **0167 tested (slpi10, 2026-12-04).** The cold run (kernel SHA-256
+  `297e166cc185c2925090a58c200fe2172e222c9a8b7b0b6baf53fc20e23aa72d`)
+  brought the DSP up at 70.729 s. The fread fix works: `fread 0x1: 512 of
+  512 bytes, eof 0`, then `370 of 512 bytes, eof 1`, then `0 of 512 bytes,
+  eof 1`; `next2` re-blocked after each. But the DSP made no further FastRPC
+  calls, never opened the registry, and watchdogged at 110.765 s (40.0 s
+  after up) with the same `TMR_CLNT_1`/`dog_virtual_user.c` message and
+  `slave-kernel = 0x7`. The last file it read was `./lowi//lowi_lp.conf`.
+  The firmware's Lowi strings (`lowi_thread.cpp`) show a file thread, then a
+  `LOWIController` that looks for the AP's WLS service (`WLS Service is
+  found` / `Failed to get the WLS Service object`); our AP has no WLS
+  service, so the controller waits and the sensor process's grace timer
+  expires.
+- **Lowi config skipped (committed `7ee2b8b`).** The gts6l mainline port
+  serves only the registry/config/socinfo tree (no `lowi_lp.conf`) and its
+  accelerometer works, so the config is not needed by the registry.
+  `fr_find` now returns NULL for `lowi.conf`/`lowi_lp.conf`; `fopen` answers
+  `EFOPEN`, so the Lowi file thread/controller is not started. The host test
+  passes (the lowi path returns `EFOPEN`, `hals.conf` still opens, and the
+  registry/stat/readdir cases are unchanged). Patch SHA-256
+  `5e12a058cd4a6d9e66158f9925a766b9d256552735c4232589e3ce99aee7e540`.
+- **Next.** Rebuild 0167 and cold-run `slpi11` for at least 240 s:
 
   ```
-  tools/cepheus-run.sh slpi10 -k work/boot/kernel-sensors/kernel.development.sweet \
+  tools/cepheus-run.sh slpi11 -k work/boot/kernel-sensors/kernel.development.sweet \
     -A work/boot/cepheus-amp.adt -G -s 240 \
     -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
     -g "adsp:|ssc:|fastrpc"
   ```
 
-  Expect `fread 0x1: 512 of 512 bytes, eof 0`, then `fread 0x1: 370 of 512
-  bytes, eof 1`, `next2` re-blocked, and no watchdog past 40 s after "up". If
-  it still watchdoggs, the next suspect is the sensor attributes/IOHIDEvent
-  feeding, not the registry.
+  Expect `fopen_with_env(lowi_lp.conf)` to answer `EFOPEN`, then the DSP to
+  ask for registry/config files (the `adsp:` log will name them) and to
+  survive past 40 s after "up". If it still watchdoggs without a further
+  FastRPC call, the Lowi service is not the only waiter; the next suspect is
+  the SSC sensor attributes/IOHIDEvent feeding.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
