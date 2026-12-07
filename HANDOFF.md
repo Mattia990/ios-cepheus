@@ -332,9 +332,9 @@ the cause candidate and the next experiment.
   sensor PD and was refused. The sensor session now uses `tgid 0x1000` and
   attaches with `pid = tgid` (the root session keeps the proven kernel
   `pid 0`). The attach's input buffer carries the same tgid. Patch SHA-256
-  `e8547f9bdad0b3c6fcb0c0f271dbc0c1385e438b56dccfe82a66b28729d4a6fe`;
+  `828bdeee10044d20be3740d986d4441accc3cee9a244c304a1388b2b338c304a`;
   it applies to the post-0166 blob `9a051db` and reproduces the edited
-  source (SHA-256 `fe0afa859821cbd3a664948c75fdf4077175d891105937a0013ee0e7e28adbfc`)
+  source (SHA-256 `9eca50bd18d55c6d4758ce8bd35ed2de7c6a374c94fcc29a04febbaa9f2072a6`)
   and `hakios_files.h` (`86709fa1…`) exactly.
 - **Next.** Build with the `xnu` workflow, then cold-run `slpi14` for at least
   240 s:
