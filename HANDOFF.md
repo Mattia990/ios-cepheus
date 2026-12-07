@@ -1,6 +1,6 @@
 # Handoff: iOS on Xiaomi Mi 9 (cepheus)
 
-Last updated **2026-12-04** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
+Last updated **2026-12-07** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
 (hardware facts, test loop, bootloader rules).
 
 ## Start here (next session)
@@ -282,20 +282,51 @@ the cause candidate and the next experiment.
   bytes). The host test opens and reads all 882 bytes and finds the key;
   the registry/stat/readdir cases are unchanged. Patch SHA-256
   `716c3175bc1b1a1df6f5e9a6e98ca3c194a23ce23ba1c0f5668c64d56a32814b`.
-- **Next.** Rebuild 0167 and cold-run `slpi12` for at least 240 s:
+- **0167 tested (slpi12, 2026-12-05).** The cold run (kernel SHA-256
+  `16a756ab71f208385bfa28c4d849fa59e3e44750d664d2550c889737b37ae9da`)
+  read the served `lowi_lp.conf` (`fread` 512/512, 370/512, 0/512 at
+  32.411-32.416 s) and Lowi registered QRTR service `0x38` (likely `LOWI_SVC`)
+  at node 9 port 14; the SSC SUID request was answered at 36.100 s. No registry
+  file was read, and the DSP watchdogged at 67.434 s, 40.0 s after "up", with
+  the same `TMR_CLNT_1`/`dog_virtual_user.c` message. All FastRPC traffic was on
+  pd 0 (the root PD, which runs Lowi); the sensor PD (`sensor_process`, b13/b19)
+  never asked, because the AP has no listener session for pd 2.
+- **Two listener sessions (0167).** Linux's `FASTRPC_INIT_ATTACH_SENSORS` path
+  sets `fl->pd = 2`, sends the attach with ctx pd 2, and runs the listener's
+  register/init2/next2 on that same pd (`msg->ctx = ctxid | fl->pd`); Android's
+  `sscrpcd` does the same after `remote_handle_open(":;createstaticpd:sensorspd")`.
+  `hakios.adsp.c` now keeps two `struct fr_session`s (pd 0 root, pd 2 sensors),
+  each with its own metadata, four argument slots, previous-answer and
+  next-call buffers and its own next2 thread. The sequence number is shared so
+  the DSP's bits 4-11 response lookup cannot collide across sessions. The
+  `apps_std` file table stays shared and is locked; every `fread` and DSP
+  `print_string` log names its pd. Each session attaches on its own kernel
+  thread (so the two attaches carry different tids, as the two Android daemons
+  do) and retries the attach once a second, up to 20 times, while the DSP's PD
+  comes up; an `attached` flag prevents a double attach. Megabyte layout: root
+  meta 0x0, root slots 0x400-0x800, sensor meta 0x800, sensor slots
+  0xc00-0x1000, root prev 0x1000, root bufs 0x21000, sensor prev 0x41000,
+  sensor bufs 0x61000, each buffer 0x20000. Patch SHA-256
+  `d95940392e6c5b0e83ba2d00137a59f955770beb6b3f3085354a0ce19251458f`;
+  it applies to the post-0166 blob `9a051db` and reproduces the edited
+  `hakios.adsp.c` (SHA-256 `4c02f7cfa3f432be53e15f2fc9391be71bfc3679daf6020f0e0d26e684b5d36d`)
+  exactly.
+- **Next.** Build with the `xnu` workflow, then cold-run `slpi13` for at least
+  240 s:
 
   ```
-  tools/cepheus-run.sh slpi12 -k work/boot/kernel-sensors/kernel.development.sweet \
+  tools/cepheus-run.sh slpi13 -k work/boot/kernel-sensors/kernel.development.sweet \
     -A work/boot/cepheus-amp.adt -G -s 240 \
     -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
     -g "adsp:|ssc:|fastrpc"
   ```
 
-  Expect `fopen_with_env(lowi_lp.conf)` to return a handle, `fread` to return
-  882 bytes with the key, and the DSP to start Lowi with the fake driver and
-  then ask for the registry/config files. If it still watchdoggs without a
-  further FastRPC call, Lowi is not the blocker; the next suspect is the
-  sensor_process's QMI/attributes initialization.
+  Expect `[pd 2] attaching/attached`, `[pd 2] ... init2 done`, then `[pd 2]`
+  `stat`/`opendir`/`readdir`/`fread` of the registry, and no watchdog past
+  40 s after "up". If it still watchdoggs, the next suspect is the sensor PD's
+  QDI service init (the last words name `TMR_CLNT_1`): log what the attach
+  answer and the sensor PD's first file questions actually are before changing
+  the reply path.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
