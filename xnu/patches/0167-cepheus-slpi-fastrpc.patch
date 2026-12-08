@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
-index 9a051db..5dddd91 100644
+index 9a051db..3d7365a 100644
 --- a/bsd/dev/hakios.adsp.c
 +++ b/bsd/dev/hakios.adsp.c
 @@ -94,6 +94,7 @@
@@ -79,7 +79,7 @@ index 9a051db..5dddd91 100644
  	if (link_runs) {
  		link_wanted = false;
  		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
-@@ -3278,6 +3297,1483 @@ link_stop(void)
+@@ -3278,6 +3297,1485 @@ link_stop(void)
  	qrtr_peer = 0;
  }
  
@@ -1314,13 +1314,15 @@ index 9a051db..5dddd91 100644
 +			struct fr_arg args[1] = { { &tgid, NULL, sizeof(tgid), fr_slot(s, 0) } };
 +
 +			/*
-+			 * The attach creates the AP listener's process in this domain's table, keyed by the
-+			 * message's pid, as Linux's fastrpc does (msg->pid = fl->tgid).  The root domain has
-+			 * always worked with the kernel's pid 0; for the sensor domain that pid made the later
-+			 * calls route to the sensor PD's own process 2, which has no listener and answered
-+			 * AEE_EINVALIDPROCESS.  Attach as the listener's own tgid instead.
++			 * The attach is a kernel invoke: Linux sends it with kernel=1, so the message carries
++			 * pid 0 and the new process group id travels in the input buffer.  The DSP then routes
++			 * the call to fastrpc_kprocess, which creates the group in the target PD.  Attaching
++			 * with the tgid as the message pid (slpi14) instead made the DSP treat it as a user
++			 * invoke in the sensor PD: the attach answered 0 but no process group appeared, and the
++			 * listener open and init2 kept returning AEE_EINVALIDPROCESS (0x80000434).  The root
++			 * domain has always attached this way; both domains do now.
 +			 */
-+			s->pid = s->pd == FR_PD_ROOT ? 0 : tgid;
++			s->pid = 0;
 +			if (fr_invoke(s, 1, 0x00010000, args, 1, 8000, &answer) != 0 || answer != 0) {
 +				printf("adsp: fastrpc: [pd %u] the attach %s (retval %d)\n", s->pd,
 +				    answer != 0 ? "was refused" : "did not answer", answer);
@@ -1563,7 +1565,7 @@ index 9a051db..5dddd91 100644
  /* ---- step 8: GLINK's queues, looked at -------------------------------------------------------------- */
  
  static bool
-@@ -3357,6 +4853,10 @@ step_link(void)
+@@ -3357,6 +4855,10 @@ step_link(void)
  		return false;
  	}
  	thread_deallocate(thread);

@@ -324,35 +324,67 @@ the cause candidate and the next experiment.
   service `0x190` answered the SUID request at 124.742 s. So the blocker is
   the sensor listener's process, not the sensor PD's QDI/timer path; the
   `TMR_CLNT_1` message is the dog reporting the stalled init.
-- **Sensor listener process id (0167, after slpi13).** The attach creates the
-  AP listener's process in the domain's table keyed by the message's pid, as
-  Linux does (`msg->pid = fl->tgid`); Android's `sscrpcd` attaches with its
-  own tgid, not 0. The sensor domain's process 2 is the sensor PD itself, so
-  attaching as `pid 2` and then calling `adsp_default_listener` routed to the
-  sensor PD and was refused. The sensor session now uses `tgid 0x1000` and
-  attaches with `pid = tgid` (the root session keeps the proven kernel
-  `pid 0`). The attach's input buffer carries the same tgid. Patch SHA-256
-  `828bdeee10044d20be3740d986d4441accc3cee9a244c304a1388b2b338c304a`;
+- **Sensor listener process id (0167, after slpi13; corrected after slpi14).**
+  slpi13 read `msg->pid = fl->tgid` in the vendor driver and concluded that
+  the sensor attach should carry its own process id. The sensor domain's
+  process 2 is the sensor PD itself, so attaching as `pid 2` and then calling
+  `adsp_default_listener` routed to the sensor PD and was refused. slpi14
+  moved the sensor session to `tgid 0x1000` and also used `pid = tgid` for
+  the attach (the root session kept the proven kernel `pid 0`). The attach's
+  input buffer carried the same tgid. Patch SHA-256
+  `828bdeee10044d20be3740d986d4441accc3cee9a244c304a1388b2b338c304a`
+  (superseded by the kernel-invoke fix below);
   it applies to the post-0166 blob `9a051db` and reproduces the edited
   source (SHA-256 `9eca50bd18d55c6d4758ce8bd35ed2de7c6a374c94fcc29a04febbaa9f2072a6`)
   and `hakios_files.h` (`86709fa1…`) exactly.
-- **Next.** Build with the `xnu` workflow, then cold-run `slpi14` for at least
-  240 s:
+- **0167 tested (slpi14, 2026-12-07).** The cold run (kernel SHA-256
+  `d54c8e68ab993fcde189237d9d4002c90ae6f67d098aa1664b1ac00b48c091ba`)
+  brought the DSP up at 95.308 s and opened the FastRPC channel at 98.317 s.
+  The root session attached as `pid 0 tid 447` with payload tgid 1, then
+  opened the listener (`0xb06cf3f0`), registered, ran `init2`, and served the
+  registry `fread`s (512/512 eof 0, 370/512 eof 1, 0/512 eof 1). The sensor
+  session attached as `pid 4096 tid 448 ctx 0x22` (payload 4096) and the
+  attach answered 0, but `remotectl_open("adsp_default_listener")` (`pid
+  4096`, `ctx 0x32`) still returned `0x80000434`, and `init2` the same; the
+  retries ran once a second through 117.377 s. The sensor PD itself was
+  alive (SSC QRTR service `0x190` announced at 98.320 s; the SUID request
+  completed at 104.017 s). The DSP gave up at 135.344 s, 40.0 s after "up",
+  with the same `TMR_CLNT_1` watchdog. So the process-id change did not
+  create a usable listener process.
+- **Sensor attach must be a kernel invoke (after slpi14).** The vendor
+  driver's `fastrpc_init_process` sends the attach through
+  `fastrpc_internal_invoke(..., kernel = 1)`; `fastrpc_invoke_send` then
+  sets `msg->pid = 0` and puts the new process group id only in the input
+  buffer. The root session has always done exactly that (attach `pid 0`
+  payload 1, open `pid 1`) and works. slpi13's sensor attach had `pid 0`
+  but payload 2, which is the sensor PD's own process (hence the open as
+  pid 2 was refused); slpi14 fixed the payload to 4096 but changed the
+  message pid to 4096 as well, so the DSP treated the attach as a user
+  invoke in the sensor PD: it answered 0 without creating the process
+  group, and the open stayed `AEE_EINVALIDPROCESS`. The sensor session now
+  keeps the attach at `pid 0` (payload `tgid = 0x1000`) and uses `pid
+  0x1000` only after the attach, as Linux does. Patch SHA-256
+  `18154d5930c662d29f5e96ee9d67d8c1bf4f7aa8cff6bc004e77f32b5c303e25`;
+  it applies to the post-0166 blob `9a051db` and reproduces the edited
+  source (SHA-256 `86be25ade21764cdc345ee5f6028ca51457bc468b401b2dec0503bcb3604fcc7`)
+  and `hakios_files.h` (`86709fa1…`) exactly.
+- **Next.** Build with the `xnu` workflow, then cold-run `slpi15` for at
+  least 240 s:
 
   ```
-  tools/cepheus-run.sh slpi14 -k work/boot/kernel-sensors/kernel.development.sweet \
+  tools/cepheus-run.sh slpi15 -k work/boot/kernel-sensors/kernel.development.sweet \
     -A work/boot/cepheus-amp.adt -G -s 240 \
     -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
     -g "adsp:|ssc:|fastrpc"
   ```
 
-  Expect `[pd 2] handle 0x1 sc 0x10000 as pid 4096`, `[pd 2] attached`,
-  `[pd 2] "adsp_default_listener" opened`, `[pd 2] init2 done`, then `[pd 2]`
-  `stat`/`opendir`/`readdir`/`fread` of the registry, and no watchdog past
-  40 s after "up". If the sensor open still returns `AEE_EINVALIDPROCESS`,
-  the next suspect is the process id itself: try the kernel thread's tid
-  (the AP reader's real process id here) or a second attach before the open,
-  and log both the attach's return and the open's error.
+  Expect `[pd 2] handle 0x1 sc 0x10000 as pid 0` (payload 4096),
+  `[pd 2] attached`, `[pd 2] "adsp_default_listener" opened`, `[pd 2] init2
+  done`, then the sensor session's `stat`/`opendir`/`readdir`/`fread` of the
+  registry, and no watchdog past 40 s after "up". If the open still returns
+  `AEE_EINVALIDPROCESS`, the DSP did not register the group: try a smaller
+  process id (a value in the hundreds, like Android's sscrpcd tgid) before
+  changing the message routing.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
