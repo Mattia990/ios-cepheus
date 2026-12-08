@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
-index 9a051db..3d7365a 100644
+index 9a051db..30b6b8b 100644
 --- a/bsd/dev/hakios.adsp.c
 +++ b/bsd/dev/hakios.adsp.c
 @@ -94,6 +94,7 @@
@@ -79,7 +79,7 @@ index 9a051db..3d7365a 100644
  	if (link_runs) {
  		link_wanted = false;
  		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
-@@ -3278,6 +3297,1485 @@ link_stop(void)
+@@ -3278,6 +3297,1521 @@ link_stop(void)
  	qrtr_peer = 0;
  }
  
@@ -116,6 +116,9 @@ index 9a051db..3d7365a 100644
 +/* (the sensor listener's process: not 2, which is the sensor PD's own process; Android's
 + * sscrpcd has a high tgid too, and the DSP keys the AP listener's process by this value) */
 +#define FR_TGID_SENSORS         0x1000u
++#define FR_SSC_SERVICE          0x190u  /* (the sensor core's QMI service: the sensor PD is up when it is) */
++#define FR_EALREADY             0x8000041Au
++#define FR_EINVALIDPROCESS      0x80000434u
 +#define FR_META0                0x0000u
 +#define FR_SLOT0                0x400u
 +#define FR_SLOT1                0x500u
@@ -1261,7 +1264,7 @@ index 9a051db..3d7365a 100644
 +}
 +
 +/* Opens the DSP's listener through remotectl (handle 0, method 0) and registers it (method 0 on its handle). */
-+static bool
++static int
 +fr_register(struct fr_session *s)
 +{
 +	static const char name[] = "adsp_default_listener";
@@ -1285,20 +1288,24 @@ index 9a051db..3d7365a 100644
 +	args[3] = (struct fr_arg){ NULL, dlerror, sizeof(dlerror), fr_slot(s, 3) };
 +	if (fr_invoke(s, 0, 0x00020200, args, 4, 10000, &answer) != 0) {
 +		printf("adsp: fastrpc: [pd %u] opening \"%s\" did not answer\n", s->pd, name);
-+		return false;
++		return -1;
 +	}
 +	if (answer != 0 || opened.error != 0) {
 +		printf("adsp: fastrpc: [pd %u] \"%s\" did not open (retval %#x, error %#x, \"%s\")\n", s->pd, name,
 +		    (uint32_t)answer, (uint32_t)opened.error, dlerror);
-+		return false;
++		return answer != 0 ? answer : opened.error;
 +	}
 +	printf("adsp: fastrpc: [pd %u] \"%s\" opened: handle %#x; registering it\n", s->pd, name, (uint32_t)opened.handle);
-+	if (fr_invoke(s, (uint32_t)opened.handle, 0, NULL, 0, 10000, &answer) != 0 || answer != 0) {
++	if (fr_invoke(s, (uint32_t)opened.handle, 0, NULL, 0, 10000, &answer) != 0) {
++		printf("adsp: fastrpc: [pd %u] the listener's registration did not answer\n", s->pd);
++		return -1;
++	}
++	if (answer != 0) {
 +		printf("adsp: fastrpc: [pd %u] the listener's registration failed (retval %#x)\n", s->pd, (uint32_t)answer);
-+		return false;
++		return answer;
 +	}
 +	printf("adsp: fastrpc: [pd %u] the listener is registered\n", s->pd);
-+	return true;
++	return 0;
 +}
 +
 +/* Attaches one process domain and registers its listener through remotectl. */
@@ -1323,19 +1330,28 @@ index 9a051db..3d7365a 100644
 +			 * domain has always attached this way; both domains do now.
 +			 */
 +			s->pid = 0;
-+			if (fr_invoke(s, 1, 0x00010000, args, 1, 8000, &answer) != 0 || answer != 0) {
-+				printf("adsp: fastrpc: [pd %u] the attach %s (retval %d)\n", s->pd,
-+				    answer != 0 ? "was refused" : "did not answer", answer);
++			if (fr_invoke(s, 1, 0x00010000, args, 1, 8000, &answer) != 0) {
++				printf("adsp: fastrpc: [pd %u] the attach did not answer\n", s->pd);
++				return false;
++			}
++			if (answer != 0 && (uint32_t)answer != FR_EALREADY) {
++				printf("adsp: fastrpc: [pd %u] the attach was refused (retval %#x)\n", s->pd, (uint32_t)answer);
 +				return false;
 +			}
 +		}
 +		s->attached = true;
-+		printf("adsp: fastrpc: [pd %u] attached\n", s->pd);
++		printf("adsp: fastrpc: [pd %u] attached%s\n", s->pd,
++		    (uint32_t)answer == FR_EALREADY ? " (the group was already there)" : "");
 +		s->pid = tgid;          /* (the listener is a process, not a kernel invoke: its calls carry the attach's tgid) */
 +	}
-+	if (!fr_register(s)) {
++	answer = fr_register(s);
++	if (answer != 0) {
 +		printf("adsp: fastrpc: [pd %u] without the registration the DSP's calls will not come; init2 is tried anyway\n",
 +		    s->pd);
++		if ((uint32_t)answer == FR_EINVALIDPROCESS) {
++			/* (the DSP does not have the process group after all: create it again on the next try) */
++			s->attached = false;
++		}
 +	}
 +	printf("adsp: fastrpc: [pd %u] init2 (handle 3)\n", s->pd);
 +	if (fr_invoke(s, 3, 0x03000000, NULL, 0, 10000, &answer) != 0 || answer != 0) {
@@ -1437,6 +1453,26 @@ index 9a051db..3d7365a 100644
 +{
 +	struct fr_session *s = parameter;
 +
++	if (s->pd == FR_PD_SENSORS) {
++		uint32_t node, port;
++		unsigned waited = 0;
++		bool up = hakios_adsp_qrtr_find(FR_SSC_SERVICE, 1, 0, &node, &port);
++
++		/*
++		 * The sensor PD is not up when the FastRPC channel opens: its SSC service appears over
++		 * QRTR about six seconds later.  slpi15 attached 5.6 s early; the attach answered 0,
++		 * but the process group was not there when the listener was opened, and the retries
++		 * only reopened the listener (the attach was not sent again).  Linux's fastrpc waits
++		 * for the sensor PDR service for the same reason.  Attach only once the SSC is up.
++		 */
++		while (!up && fastrpc.wanted && waited < 30000) {
++			sleep_ms(100);
++			waited += 100;
++			up = hakios_adsp_qrtr_find(FR_SSC_SERVICE, 1, 0, &node, &port);
++		}
++		printf("adsp: fastrpc: [pd %u] the sensor core %s after %u ms; attaching\n", s->pd,
++		    up ? "is up" : "did not come up", waited);
++	}
 +	for (unsigned tries = 0; fastrpc.wanted && tries < 20; tries++) {
 +		if (fr_attach(s)) {
 +			fr_next2_loop(s);
@@ -1565,7 +1601,7 @@ index 9a051db..3d7365a 100644
  /* ---- step 8: GLINK's queues, looked at -------------------------------------------------------------- */
  
  static bool
-@@ -3357,6 +4855,10 @@ step_link(void)
+@@ -3357,6 +4891,10 @@ step_link(void)
  		return false;
  	}
  	thread_deallocate(thread);

@@ -368,23 +368,53 @@ the cause candidate and the next experiment.
   it applies to the post-0166 blob `9a051db` and reproduces the edited
   source (SHA-256 `86be25ade21764cdc345ee5f6028ca51457bc468b401b2dec0503bcb3604fcc7`)
   and `hakios_files.h` (`86709fa1…`) exactly.
-- **Next.** Build with the `xnu` workflow, then cold-run `slpi15` for at
+- **0167 tested (slpi15, 2026-12-09).** The cold run (kernel SHA-256
+  `6fd03d207bf40dd62fd17143e7d7179e8a7ebe725f56e008b02ae425b0d8158d`)
+  brought the SLPI up at 269.471 s and opened the FastRPC channel at
+  272.579 s. The attach now went out as a kernel invoke (`[pd 2] handle 0x1
+  sc 0x10000 as pid 0`, payload 4096) and answered 0. The root session
+  again worked end to end (listener opened, registered, `init2` done,
+  registry `fread`s at 274.48 s). The sensor listener open at 272.581 s
+  (`pid 4096`, `ctx 0x32`) still returned `0x80000434`, and `init2` the
+  same; the retry loop only reopened the listener once a second (the
+  attach was not sent again). The sensor PD was not up yet: its SSC QRTR
+  service `0x190` was only queried successfully at 278.157 s, 5.58 s
+  after the attach. The DSP gave up at 309.508 s, 40.0 s after "up", with
+  the same `TMR_CLNT_1` watchdog.
+- **The sensor attach must wait for the sensor PD (after slpi15).** Linux's
+  `fastrpc_init_process` waits on the sensor PDR service-location name
+  before the attach for exactly this reason. The SLPI root FastRPC channel
+  is open before the sensor PD image is up, and the sensor attach sent in
+  that window answers 0 but leaves no usable process group when the
+  listener is opened. The retry must also repeat the attach, not just the
+  open. `fr_session_thread` now polls `hakios_adsp_qrtr_find(0x190, 1, 0,
+  …)` and attaches only after the SSC service appears (30 s cap; it
+  usually appears ~6 s after the channel). `fr_register` returns the AEE
+  code, so `AEE_EINVALIDPROCESS` clears `s->attached` and the next try
+  re-sends `process_group.create`; `AEE_EALREADY` is accepted as success.
+  Patch SHA-256
+  `968ebf34cb75b89e17c490144fa1ab1be84ca7f7251a378369b827249d2a1c15`;
+  it applies to the post-0166 blob `9a051db` and reproduces the edited
+  source (SHA-256 `a7a880e7acc803cf3f42e44166c6e2a80034d9b1db7ff6e64a277d038dfcf4a0`)
+  and `hakios_files.h` (`86709fa1…`) exactly.
+- **Next.** Build with the `xnu` workflow, then cold-run `slpi16` for at
   least 240 s:
 
   ```
-  tools/cepheus-run.sh slpi15 -k work/boot/kernel-sensors/kernel.development.sweet \
+  tools/cepheus-run.sh slpi16 -k work/boot/kernel-sensors/kernel.development.sweet \
     -A work/boot/cepheus-amp.adt -G -s 240 \
     -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
     -g "adsp:|ssc:|fastrpc"
   ```
 
-  Expect `[pd 2] handle 0x1 sc 0x10000 as pid 0` (payload 4096),
-  `[pd 2] attached`, `[pd 2] "adsp_default_listener" opened`, `[pd 2] init2
-  done`, then the sensor session's `stat`/`opendir`/`readdir`/`fread` of the
-  registry, and no watchdog past 40 s after "up". If the open still returns
-  `AEE_EINVALIDPROCESS`, the DSP did not register the group: try a smaller
-  process id (a value in the hundreds, like Android's sscrpcd tgid) before
-  changing the message routing.
+  Expect `[pd 2] the sensor core is up after N ms; attaching`, then
+  `[pd 2] handle 0x1 sc 0x10000 as pid 0` (payload 4096), `[pd 2] attached`,
+  `[pd 2] "adsp_default_listener" opened`, `[pd 2] init2 done`, then the
+  sensor session's `stat`/`opendir`/`readdir`/`fread` of the registry, and
+  no watchdog past 40 s after "up". If the open still returns
+  `AEE_EINVALIDPROCESS` after the SSC is up, the next suspect is the
+  process id itself: try a smaller value (a few hundred, like Android's
+  sscrpcd tgid) and log each re-attach.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
