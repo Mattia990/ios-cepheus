@@ -1,6 +1,6 @@
 # Handoff: iOS on Xiaomi Mi 9 (cepheus)
 
-Last updated **2026-12-07** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
+Last updated **2026-12-09** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
 (hardware facts, test loop, bootloader rules).
 
 ## Start here (next session)
@@ -377,44 +377,87 @@ the cause candidate and the next experiment.
   registry `fread`s at 274.48 s). The sensor listener open at 272.581 s
   (`pid 4096`, `ctx 0x32`) still returned `0x80000434`, and `init2` the
   same; the retry loop only reopened the listener once a second (the
-  attach was not sent again). The sensor PD was not up yet: its SSC QRTR
-  service `0x190` was only queried successfully at 278.157 s, 5.58 s
-  after the attach. The DSP gave up at 309.508 s, 40.0 s after "up", with
+  attach was not sent again). Its first successful query of the SSC QRTR
+  service `0x190` was at 278.157 s, 5.58 s after the attach; slpi16 later
+  showed the service is advertised from channel open, so that delay was
+  not the sensor PD appearing. The DSP gave up at 309.508 s, 40.0 s after
+  the SLPI came up, with
   the same `TMR_CLNT_1` watchdog.
-- **The sensor attach must wait for the sensor PD (after slpi15).** Linux's
-  `fastrpc_init_process` waits on the sensor PDR service-location name
-  before the attach for exactly this reason. The SLPI root FastRPC channel
-  is open before the sensor PD image is up, and the sensor attach sent in
-  that window answers 0 but leaves no usable process group when the
-  listener is opened. The retry must also repeat the attach, not just the
-  open. `fr_session_thread` now polls `hakios_adsp_qrtr_find(0x190, 1, 0,
-  …)` and attaches only after the SSC service appears (30 s cap; it
-  usually appears ~6 s after the channel). `fr_register` returns the AEE
-  code, so `AEE_EINVALIDPROCESS` clears `s->attached` and the next try
-  re-sends `process_group.create`; `AEE_EALREADY` is accepted as success.
-  Patch SHA-256
-  `968ebf34cb75b89e17c490144fa1ab1be84ca7f7251a378369b827249d2a1c15`;
+- **0167 tested (slpi16, 2026-12-09).** The cold run (kernel SHA-256
+  `bd7ddd8b13d014652a3031d7f3b7ed5867f4ce6b33295367bf29f1a2ded22676`)
+  opened the FastRPC channel at 35.470 s. The root session
+  attached at 35.471 s and its listener was open, registered and through
+  `init2` by 35.479 s; its `next2` went out at 35.479 s. The sensor
+  session waited 100 ms for the SSC service, then attached at
+  35.571–35.572 s (`handle 0x1 sc 0x10000 as pid 0`, payload 4096). The
+  DSP gave up at 35.589 s, 17 ms later. The sensor image's skel is in
+  b12: at `0xb2138b04` it loads `lpra[0].pv`, and at `0xb2138b08` the
+  `memub(r2+#0x3)` faults — the mapped-argument pointer itself is bad,
+  not a field the AP decodes differently. b12 spans `0xb2100000`–
+  `0xb2239ec1`, so the fault is 0x70 bytes into its skel. No attach
+  answer ever came. This is the sensor PD's own b12 image, not the public
+  `SENSOR_reloc.elf` (that one is a different build; compare structure
+  only).
+- **The SSC-service wait was based on a false premise (after slpi16).**
+  Service `0x190` is advertised as soon as the FastRPC channel opens in
+  both slpi15 and slpi16. slpi15's successful query at 278.157 s was just
+  its first QRTR attempt, 5.58 s after the channel, not the sensor PD
+  appearing. Waiting for `0x190` therefore attaches no later than slpi15
+  did. The difference is ordering: slpi15 sent both attaches back to back
+  before root `init2`/`next2`, and the DSP survived; slpi16 sent the
+  sensor attach after root `next2` was already in flight, and the sensor
+  process faulted in its skel. slpi17 creates both process groups in
+  `fastrpc_thread` before starting either listener thread, so the sensor
+  attach is ordered as in slpi15 regardless of scheduling; the SSC wait is
+  removed and the root session is unchanged.
+- **`createstaticpd` is AP userspace only (2026-12-09).** Disassembling
+  the phone's vendor listener library shows
+  `remote_handle_open(":;./\\createstaticpd:sensorspd")` is handled
+  entirely in AP userspace (`dsppd = ATTACH_SENSORS_PD`, no DSP call); the
+  kernel then invokes `FASTRPC_INIT_ATTACH_SENSORS` (pd 2). The phone runs
+  `sscrpcd` as `/vendor/bin/sscrpcd sensorspd`, and its listener library
+  uses exactly `":;./\\createstaticpd:"` and `"adsp_default_listener"`.
+  The AP-side string is therefore not the missing piece; the DSP-side
+  attach payload is still the vendor's process-group create.
+- **SLPI FastRPC SMMU map (live DTS, 2026-12-09).** cb13/14/15 use
+  streams `0x5a1`→CB1 (ours), `0x5a2`→CB2, `0x5a3`→CB3, with
+  `shared-cb = <4>`. Addresses encode the CB in bits 32–35, so CB3 would
+  be `0x380000000`. The vendor's `fastrpc_cb_probe` takes
+  `sess->smmu.cb = iommuspec.args[0] & 0xf` and adds `cb << 32` to
+  `buf->phys`; on stream `0x5a1` our `FR_IOVA 0x180000000` is numerically
+  the vendor's `0x1_80000000`. Session allocation is first-free; with
+  `sscrpcd sensorspd` the only SLPI client, its first session is CB1, so
+  CB1 remains the likely context for the sensor PD — to be tested only if
+  the ordered attach still leaves the group invalid.
+- **0167 (slpi17) rebuilt.** Patch SHA-256
+  `df0c055e6f3ade823f5963f3e3fc17e500405acc0b009a3e849d3fc7eebc21e2`;
   it applies to the post-0166 blob `9a051db` and reproduces the edited
-  source (SHA-256 `a7a880e7acc803cf3f42e44166c6e2a80034d9b1db7ff6e64a277d038dfcf4a0`)
-  and `hakios_files.h` (`86709fa1…`) exactly.
-- **Next.** Build with the `xnu` workflow, then cold-run `slpi16` for at
+  source (SHA-256 `ccae132bc372a914be044bcfea134c04c6ed9c2a9a2df2c65a60a0e286b86ddd`)
+  and `hakios_files.h` (`86709fa1…`) exactly. Change: split
+  `process_group.create` from register/`init2`; `fastrpc_thread` creates
+  both groups before starting either session thread; remove the SSC wait.
+  Registration failure with `AEE_EINVALIDPROCESS` allows one logged
+  re-attach; after that the open/`init2` retries without re-creating, so a
+  second create cannot be mistaken for the root `next2` crash trigger.
+- **Next.** Build with the `xnu` workflow, then cold-run `slpi17` for at
   least 240 s:
 
   ```
-  tools/cepheus-run.sh slpi16 -k work/boot/kernel-sensors/kernel.development.sweet \
+  tools/cepheus-run.sh slpi17 -k work/boot/kernel-sensors/kernel.development.sweet \
     -A work/boot/cepheus-amp.adt -G -s 240 \
     -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
     -g "adsp:|ssc:|fastrpc"
   ```
 
-  Expect `[pd 2] the sensor core is up after N ms; attaching`, then
-  `[pd 2] handle 0x1 sc 0x10000 as pid 0` (payload 4096), `[pd 2] attached`,
-  `[pd 2] "adsp_default_listener" opened`, `[pd 2] init2 done`, then the
-  sensor session's `stat`/`opendir`/`readdir`/`fread` of the registry, and
-  no watchdog past 40 s after "up". If the open still returns
-  `AEE_EINVALIDPROCESS` after the SSC is up, the next suspect is the
-  process id itself: try a smaller value (a few hundred, like Android's
-  sscrpcd tgid) and log each re-attach.
+  Expect both attaches back to back right after the channel opens, then
+  the root listener open/register/`init2`/`next2`, and no DSP fault while
+  the sensor attach is in flight. If the sensor listener open still
+  returns `AEE_EINVALIDPROCESS`, test the sensor PD's SMMU context first:
+  one logged variant at a time, CB3/`0x5a3` at `0x380000000` (root
+  unchanged). If that fails, try a smaller process id (a few hundred, like
+  Android's sscrpcd tgid), then 32-bit `remote_arg` metadata, an input
+  buffer below `0x80000000`, and a `client_id`-style payload instead of
+  tgid 4096.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
