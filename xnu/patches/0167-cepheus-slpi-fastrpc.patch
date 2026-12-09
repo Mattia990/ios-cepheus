@@ -1,5 +1,5 @@
 diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
-index 9a051db..f70a4ff 100644
+index 9a051db..0674f07 100644
 --- a/bsd/dev/hakios.adsp.c
 +++ b/bsd/dev/hakios.adsp.c
 @@ -94,6 +94,7 @@
@@ -79,10 +79,11 @@ index 9a051db..f70a4ff 100644
  	if (link_runs) {
  		link_wanted = false;
  		for (unsigned ms = 0; ms < 2000 && link_runs; ms++) {
-@@ -3278,6 +3297,1531 @@ link_stop(void)
+@@ -3278,85 +3297,1622 @@ link_stop(void)
  	qrtr_peer = 0;
  }
  
+-/* ---- step 8: GLINK's queues, looked at -------------------------------------------------------------- */
 +/* ---- FastRPC: the sensor core's listener (0167) ------------------------------------------------------ */
 +
 +/*
@@ -123,8 +124,10 @@ index 9a051db..f70a4ff 100644
 +#define FR_SLOT1                0x500u
 +#define FR_SLOT2                0x600u
 +#define FR_SLOT3                0x700u
-+#define FR_META1                0x800u
-+#define FR_SLOT1_0              0xc00u
++/* (each session's metadata must start on a page: it is the page the DSP reads the rpra array
++ * from, and the vendor's metadata buffer is page-aligned) */
++#define FR_META1                0x81000u
++#define FR_SLOT1_0              0x81400u
 +#define FR_PREV0                0x1000u
 +#define FR_PREV1                0x41000u
 +#define FR_BUFS0                0x21000u
@@ -338,11 +341,14 @@ index 9a051db..f70a4ff 100644
 +		printf("adsp: fastrpc:   %s\n", line);
 +	}
 +}
-+
+ 
 +/* Finds the stream's match register (or a bypass one), and a context of the SMMU's that nobody uses. */
-+static bool
+ static bool
+-step_queues(void)
 +fr_smmu_find(void)
-+{
+ {
+-	struct glink_message message;
+-	uint32_t head, tail;
 +	bool used[256] = { false };
 +	uint32_t scr0, idr0, idr1, matches, contexts;
 +
@@ -409,7 +415,11 @@ index 9a051db..f70a4ff 100644
 +	fastrpc.found = true;
 +	return true;
 +}
-+
+ 
+-	announce("find GLINK's descriptor and the two queues, and read what the audio DSP has put into its own");
+-	if (!glink_find()) {
+-		printf("adsp: %u: GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
+-		    "the DSP's %#x of %u)\n", step, glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
 +/* Our megabyte behind the DSP's addresses from FR_IOVA on, through a context of ours. */
 +static bool
 +fr_smmu_on(void)
@@ -423,8 +433,16 @@ index 9a051db..f70a4ff 100644
 +	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 +		fastrpc.tables = 0;
 +		printf("adsp: fastrpc: no memory for the SMMU's page tables\n");
-+		return false;
-+	}
+ 		return false;
+ 	}
+-	head = smem_word(glink.descriptor + GLINK_THEIR_HEAD);
+-	tail = smem_word(glink.descriptor + GLINK_THEIR_TAIL);
+-	printf("adsp: %u: our queue: %u bytes at %#lx, written to %#x, read by the DSP to %#x; the DSP's: %u bytes at %#lx, written "
+-	    "to %#x, read by us to %#x\n", step, glink.ours_size, SMEM_PHYS + glink.ours, smem_word(glink.descriptor + GLINK_OUR_HEAD),
+-	    smem_word(glink.descriptor + GLINK_OUR_TAIL), glink.theirs_size, SMEM_PHYS + glink.theirs, head, tail);
+-	for (uint32_t at = 0, shown = 0; at + sizeof(message) <= head && head < glink.theirs_size && tail == 0 && shown < 8; shown++) {
+-		char name[33] = "";
+-		uint32_t length = sizeof(message);
 +	root = (uint64_t *)fastrpc.tables;
 +	second = (uint64_t *)(fastrpc.tables + 4096);
 +	third = (uint64_t *)(fastrpc.tables + 8192);
@@ -475,7 +493,11 @@ index 9a051db..f70a4ff 100644
 +	printf("adsp: fastrpc: stream %#x goes through context %u, with our page tables\n", FR_STREAM, fastrpc.context);
 +	return true;
 +}
-+
+ 
+-		glink_peek(&message, at, sizeof(message));
+-		if (message.command == GLINK_OPEN) {
+-			glink_peek(name, at + 8, message.param2 < 32 ? message.param2 : 32);
+-			length += message.param2;
 +static void
 +fastrpc_smmu_off(void)
 +{
@@ -537,19 +559,25 @@ index 9a051db..f70a4ff 100644
 +		ok = fr_smmu_find();
 +		if (ok && !fastrpc.passed) {
 +			ok = fr_smmu_on();
-+		}
+ 		}
+-		printf("adsp: %u:   in the DSP's queue at %#x: %s %u %#x %s\n", step, at, glink_name(message.command), message.param1,
+-		    message.param2, name);
+-		if (message.command != GLINK_VERSION && message.command != GLINK_OPEN) {
+-			break;
 +		lck_mtx_unlock(&hakios_smmu_lock);
 +		if (!ok) {
 +			return false;
-+		}
-+	}
+ 		}
+-		at += (length + 7) & ~7u;
+ 	}
 +	fastrpc.dsp = fastrpc.passed ? fastrpc.phys : FR_IOVA;
 +	printf("adsp: fastrpc: the arguments are at %#llx (physical %#llx, %s)\n", (unsigned long long)fastrpc.dsp,
 +	    (unsigned long long)fastrpc.phys, fastrpc.passed ? "the stream passes physical addresses through" :
 +	    "the stream is translated");
-+	return true;
-+}
-+
+ 	return true;
+ }
+ 
+-/* ---- step 9: GLINK, spoken -------------------------------------------------------------------------- */
 +/* Fills the invoke's metadata; the page the DSP maps is the whole megabyte. */
 +static void
 +fr_metadata(const struct fr_session *s, const struct fr_arg *args, uint32_t n)
@@ -602,8 +630,15 @@ index 9a051db..f70a4ff 100644
 +	msg.header.ctx = ctx;
 +	msg.header.handle = handle;
 +	msg.header.sc = sc;
-+	msg.page.addr = fastrpc.dsp;
-+	msg.page.size = FR_BYTES;
++	/*
++	 * The DSP reads the rpra array from page.addr; it must be this session's metadata, not the
++	 * megabyte's base.  With page.addr at the base, the sensor session's create read the root
++	 * session's current arguments: it created the root's process group in pd 2 (so the open as
++	 * pid 4096 was EINVALIDPROCESS), and a later create read the root's in-flight next2 arguments
++	 * and faulted in b12.  The vendor sends the metadata buffer's page, not the whole region.
++	 */
++	msg.page.addr = fastrpc.dsp + s->meta;
++	msg.page.size = PAGE_SIZE;
 +	__asm__ volatile ("dmb sy" : : : "memory");
 +	printf("adsp: fastrpc: [pd %u] handle %#x sc %#x as pid %u tid %u, ctx %#llx\n", s->pd, handle, sc, msg.pid,
 +	    msg.tid, (unsigned long long)ctx);
@@ -661,7 +696,7 @@ index 9a051db..f70a4ff 100644
 +{
 +	struct fr_rsp rsp;
 +	uint64_t waiting[2];
-+
+ 
 +	if (length < sizeof(rsp)) {
 +		printf("adsp: fastrpc: %u bytes from the DSP: too short for a response\n", length);
 +		fr_hex(data, length);
@@ -687,11 +722,16 @@ index 9a051db..f70a4ff 100644
 +}
 +
 +/* Logs one reverse call's scalars and its serialized buffers. */
-+static bool
+ static bool
+-step_link(void)
 +fr_log_call(uint32_t pd, uint32_t ctx, uint32_t handle, uint32_t sc, const uint8_t *data, uint32_t length)
-+{
+ {
+-	thread_t thread;
+-	uint64_t began;
 +	uint32_t in = sc >> 16 & 0xff, out = sc >> 8 & 0xff, method = sc >> 24 & 0x1f, at = 0;
-+
+ 
+-	if (!dsp_started || glink.descriptor == 0) {
+-		return false;
 +	printf("adsp: fastrpc: [pd %u] the DSP calls handle %#x, method %u (ctx %#x, sc %#x: %u in, %u out, %u handles), "
 +	    "%u bytes\n", pd, handle, method, ctx, sc, in, out, (sc >> 4 & 0xf) + (sc & 0xf), length);
 +	for (uint32_t i = 0; i < in; i++) {
@@ -715,7 +755,16 @@ index 9a051db..f70a4ff 100644
 +		} else {
 +			printf("adsp: fastrpc:   input %u: empty\n", i);
 +		}
-+	}
+ 	}
+-	announce("take up GLINK with the audio DSP: our version, then whatever its messages call for; a thread of ours listens "
+-	    "from here on, every millisecond");
+-	snprintf(last_write, sizeof(last_write), "step %u took up GLINK", step);
+-	lck_mtx_lock(&glink_lock);
+-	glink.features = GLINK_INTENT_REUSE;
+-	glink.agreed = glink.broken = false;
+-	glink.said = glink.heard = 0;
+-	for (unsigned c = 0; c < CHANNELS; c++) {
+-		struct glink_channel *channel = &glink.channel[c];
 +	for (uint32_t i = 0; i < out; i++) {
 +		if (at + 4 > length) {
 +			printf("adsp: fastrpc:   output %u is cut off\n", i);
@@ -726,7 +775,10 @@ index 9a051db..f70a4ff 100644
 +	}
 +	return true;
 +}
-+
+ 
+-		channel->asked = channel->acknowledged = channel->open = false;
+-		channel->theirs = channel->our_intent_count = 0;
+-		bzero(channel->their_intents, sizeof(channel->their_intents));
 +/* The last part of a path: the file table is keyed by name, whatever directory the DSP names. */
 +static const char *
 +fr_basename(const char *path)
@@ -737,7 +789,21 @@ index 9a051db..f70a4ff 100644
 +		if (*p == '/') {
 +			base = p + 1;
 +		}
-+	}
+ 	}
+-	apr_in = apr_out = 0;
+-	audio_up = false;
+-	bzero(glink.others, sizeof(glink.others));
+-	glink.trace = 60;
+-	glink.up = true;
+-	qrtr_hellos = qrtr_in = qrtr_out = qrtr_lookups = 0;
+-	doorbell.since = began = now_us();
+-	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
+-	lck_mtx_unlock(&glink_lock);
+-	link_wanted = link_runs = true;
+-	if (kernel_thread_start(link_thread, NULL, &thread) != KERN_SUCCESS) {
+-		link_wanted = link_runs = false;
+-		printf("adsp: %u: no thread\n", step);
+-		return false;
 +	return base;
 +}
 +
@@ -1363,9 +1429,9 @@ index 9a051db..f70a4ff 100644
 +		    s->pd);
 +		if ((uint32_t)answer == FR_EINVALIDPROCESS) {
 +			/*
-+			 * The DSP does not have the process group after all.  Create it once more, and only
-+			 * once: a create sent while the root listener's next2 is in flight is what preceded
-+			 * the sensor process fault in slpi16, so repeated creates would confound this run.
++			 * The DSP does not have the process group after all.  Try once more, and only once:
++			 * slpi16's fault came from the create reading the root session's arguments, not from
++			 * the retry itself, and the retry now reads its own metadata page.
 +			 */
 +			if (!s->reattached) {
 +				s->reattached = true;
@@ -1517,10 +1583,9 @@ index 9a051db..f70a4ff 100644
 +	fastrpc.running = sizeof(fastrpc.session) / sizeof(fastrpc.session[0]);
 +	lck_mtx_unlock(&fastrpc_lock);
 +	/*
-+	 * slpi16 sent the sensor attach only after the root listener's init2/next2 were already in
-+	 * flight, and the DSP's sensor process faulted inside its process-group skel.  slpi15 sent
-+	 * both attaches back to back and did not crash.  Create both groups here, before either
-+	 * listener opens, so the order does not depend on the two threads' scheduling.
++	 * Create both groups before either listener opens, as slpi15 did: the sensor create must not
++	 * race the root listener's init2/next2, and this makes the order independent of the two
++	 * session threads' scheduling.
 +	 */
 +	for (unsigned i = 0; i < sizeof(fastrpc.session) / sizeof(fastrpc.session[0]); i++) {
 +		(void)fr_attach_group(&fastrpc.session[i]);
@@ -1608,17 +1673,90 @@ index 9a051db..f70a4ff 100644
 +	printf("adsp: fastrpc: %s\n", fastrpc.runs ? "THE THREAD DOES NOT END" : "stopped");
 +}
 +
- /* ---- step 8: GLINK's queues, looked at -------------------------------------------------------------- */
- 
- static bool
-@@ -3357,6 +4901,10 @@ step_link(void)
- 		return false;
- 	}
- 	thread_deallocate(thread);
++/* ---- step 8: GLINK's queues, looked at -------------------------------------------------------------- */
++
++static bool
++step_queues(void)
++{
++	struct glink_message message;
++	uint32_t head, tail;
++
++	announce("find GLINK's descriptor and the two queues, and read what the audio DSP has put into its own");
++	if (!glink_find()) {
++		printf("adsp: %u: GLINK's items are not all there, or not of a shape this knows (descriptor %#x, ours %#x of %u bytes, "
++		    "the DSP's %#x of %u)\n", step, glink.descriptor, glink.ours, glink.ours_size, glink.theirs, glink.theirs_size);
++		return false;
++	}
++	head = smem_word(glink.descriptor + GLINK_THEIR_HEAD);
++	tail = smem_word(glink.descriptor + GLINK_THEIR_TAIL);
++	printf("adsp: %u: our queue: %u bytes at %#lx, written to %#x, read by the DSP to %#x; the DSP's: %u bytes at %#lx, written "
++	    "to %#x, read by us to %#x\n", step, glink.ours_size, SMEM_PHYS + glink.ours, smem_word(glink.descriptor + GLINK_OUR_HEAD),
++	    smem_word(glink.descriptor + GLINK_OUR_TAIL), glink.theirs_size, SMEM_PHYS + glink.theirs, head, tail);
++	for (uint32_t at = 0, shown = 0; at + sizeof(message) <= head && head < glink.theirs_size && tail == 0 && shown < 8; shown++) {
++		char name[33] = "";
++		uint32_t length = sizeof(message);
++
++		glink_peek(&message, at, sizeof(message));
++		if (message.command == GLINK_OPEN) {
++			glink_peek(name, at + 8, message.param2 < 32 ? message.param2 : 32);
++			length += message.param2;
++		}
++		printf("adsp: %u:   in the DSP's queue at %#x: %s %u %#x %s\n", step, at, glink_name(message.command), message.param1,
++		    message.param2, name);
++		if (message.command != GLINK_VERSION && message.command != GLINK_OPEN) {
++			break;
++		}
++		at += (length + 7) & ~7u;
++	}
++	return true;
++}
++
++/* ---- step 9: GLINK, spoken -------------------------------------------------------------------------- */
++
++static bool
++step_link(void)
++{
++	thread_t thread;
++	uint64_t began;
++
++	if (!dsp_started || glink.descriptor == 0) {
++		return false;
++	}
++	announce("take up GLINK with the audio DSP: our version, then whatever its messages call for; a thread of ours listens "
++	    "from here on, every millisecond");
++	snprintf(last_write, sizeof(last_write), "step %u took up GLINK", step);
++	lck_mtx_lock(&glink_lock);
++	glink.features = GLINK_INTENT_REUSE;
++	glink.agreed = glink.broken = false;
++	glink.said = glink.heard = 0;
++	for (unsigned c = 0; c < CHANNELS; c++) {
++		struct glink_channel *channel = &glink.channel[c];
++
++		channel->asked = channel->acknowledged = channel->open = false;
++		channel->theirs = channel->our_intent_count = 0;
++		bzero(channel->their_intents, sizeof(channel->their_intents));
++	}
++	apr_in = apr_out = 0;
++	audio_up = false;
++	bzero(glink.others, sizeof(glink.others));
++	glink.trace = 60;
++	glink.up = true;
++	qrtr_hellos = qrtr_in = qrtr_out = qrtr_lookups = 0;
++	doorbell.since = began = now_us();
++	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
++	lck_mtx_unlock(&glink_lock);
++	link_wanted = link_runs = true;
++	if (kernel_thread_start(link_thread, NULL, &thread) != KERN_SUCCESS) {
++		link_wanted = link_runs = false;
++		printf("adsp: %u: no thread\n", step);
++		return false;
++	}
++	thread_deallocate(thread);
 +	if (board->sensors_only) {
 +		/* (started here, not after QRTR's hello: the sensor core opens its FastRPC channel early, and the listener must be there) */
 +		fastrpc_start();
-+	}
+ 	}
+-	thread_deallocate(thread);
  	for (unsigned ms = 0; ms < 5000 && !glink.channel[CHANNEL_QRTR].open && !glink.broken; ms++) {
  		sleep_ms(1);
  	}

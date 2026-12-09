@@ -304,9 +304,10 @@ the cause candidate and the next experiment.
   thread (so the two attaches carry different tids, as the two Android daemons
   do) and retries the attach once a second, up to 20 times, while the DSP's PD
   comes up; an `attached` flag prevents a double attach. Megabyte layout: root
-  meta 0x0, root slots 0x400-0x800, sensor meta 0x800, sensor slots
-  0xc00-0x1000, root prev 0x1000, root bufs 0x21000, sensor prev 0x41000,
-  sensor bufs 0x61000, each buffer 0x20000. Patch SHA-256
+  meta 0x0, root slots 0x400-0x800, sensor meta 0x81000 (moved from
+  0x800 by slpi18 so the DSP receives a page-aligned metadata address),
+  sensor slots 0x81400-0x81800, root prev 0x1000, root bufs 0x21000,
+  sensor prev 0x41000, sensor bufs 0x61000, each buffer 0x20000. Patch SHA-256
   `d95940392e6c5b0e83ba2d00137a59f955770beb6b3f3085354a0ce19251458f`;
   it applies to the post-0166 blob `9a051db` and reproduces the edited
   `hakios.adsp.c` (SHA-256 `4c02f7cfa3f432be53e15f2fc9391be71bfc3679daf6020f0e0d26e684b5d36d`)
@@ -429,35 +430,49 @@ the cause candidate and the next experiment.
   `sscrpcd sensorspd` the only SLPI client, its first session is CB1, so
   CB1 remains the likely context for the sensor PD — to be tested only if
   the ordered attach still leaves the group invalid.
-- **0167 (slpi17) rebuilt.** Patch SHA-256
-  `df0c055e6f3ade823f5963f3e3fc17e500405acc0b009a3e849d3fc7eebc21e2`;
+- **0167 tested (slpi17, 2026-12-09).** The cold run (kernel SHA-256
+  `ac4abfd383c46557f98135b318fc8b845b75c5f40cd1ef4aa2cdc451b3918904`)
+  opened the channel at 67.433 s. Both creates went out back to back at
+  67.433–67.436 s, before the root register/`init2` (67.437–67.440 s);
+  the sensor create answered 0 and did not crash. The sensor listener
+  open (pid 4096, ctx 0x42) still returned `0x80000434`, and `init2` the
+  same. The one logged re-attach at 68.440 s was followed 17 ms later by
+  the same b12 give-up (`PC=0xb2138b08`), reproducing slpi16's fault.
+- **The sensor create was reading the root session's arguments (after
+  slpi17).** The DSP reads the rpra array from the message's `page.addr`,
+  and the vendor sends the *metadata buffer's* page there. Our sessions
+  share one megabyte, but only the root's metadata is at offset 0; the
+  sensor's was at 0x800 while `page.addr` was always the region's base.
+  Every sensor create therefore read the root's current argument array:
+  it created the root's process group (tgid 1) in pd 2, and the open as
+  pid 4096 was `AEE_EINVALIDPROCESS`. That explains slpi13–slpi17
+  consistently — the payload was never read. The slpi16/slpi17 fault is
+  the same aliasing when the root's `next2` arguments occupy that page.
+- **0167 (slpi18) rebuilt.** Patch SHA-256
+  `33ac15551c2c835a99f123a6f6e4c533eaf25e050ca9fe9f530f10d6b9cf8f1e`;
   it applies to the post-0166 blob `9a051db` and reproduces the edited
-  source (SHA-256 `ccae132bc372a914be044bcfea134c04c6ed9c2a9a2df2c65a60a0e286b86ddd`)
-  and `hakios_files.h` (`86709fa1…`) exactly. Change: split
-  `process_group.create` from register/`init2`; `fastrpc_thread` creates
-  both groups before starting either session thread; remove the SSC wait.
-  Registration failure with `AEE_EINVALIDPROCESS` allows one logged
-  re-attach; after that the open/`init2` retries without re-creating, so a
-  second create cannot be mistaken for the root `next2` crash trigger.
-- **Next.** Build with the `xnu` workflow, then cold-run `slpi17` for at
-  least 240 s:
+  source (SHA-256 `7b12a4405a2faddc426c3c817d2c07ed2b412439ed8c462cccf7e09c0715c4f9`)
+  and `hakios_files.h` (`86709fa1…`) exactly. `page.addr` is now
+  `fastrpc.dsp + s->meta` and `page.size` is `PAGE_SIZE` (the vendor's
+  metadata size). The sensor metadata and slots moved to page-aligned
+  offsets 0x81000/0x81400 so the DSP cannot mask the offset back to the
+  root's page; the root's layout is unchanged.
+- **Next.** Build, then cold-run `slpi18` for at least 240 s:
 
   ```
-  tools/cepheus-run.sh slpi17 -k work/boot/kernel-sensors/kernel.development.sweet \
+  tools/cepheus-run.sh slpi18 -k work/boot/kernel-sensors/kernel.development.sweet \
     -A work/boot/cepheus-amp.adt -G -s 240 \
     -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
     -g "adsp:|ssc:|fastrpc"
   ```
 
-  Expect both attaches back to back right after the channel opens, then
-  the root listener open/register/`init2`/`next2`, and no DSP fault while
-  the sensor attach is in flight. If the sensor listener open still
-  returns `AEE_EINVALIDPROCESS`, test the sensor PD's SMMU context first:
-  one logged variant at a time, CB3/`0x5a3` at `0x380000000` (root
-  unchanged). If that fails, try a smaller process id (a few hundred, like
-  Android's sscrpcd tgid), then 32-bit `remote_arg` metadata, an input
-  buffer below `0x80000000`, and a `client_id`-style payload instead of
-  tgid 4096.
+  Expect the sensor create to read payload 4096 from its own metadata:
+  `[pd 2] attached`, then `[pd 2] "adsp_default_listener" opened`,
+  `[pd 2] init2 done`, then its `stat`/`opendir`/`readdir`/`fread` calls,
+  with no b12 fault. If the open still returns `AEE_EINVALIDPROCESS`, test
+  the sensor PD's SMMU context next (CB3/`0x5a3` at `0x380000000`, root
+  unchanged), then 32-bit `remote_arg` metadata and an input buffer below
+  `0x80000000`.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps
