@@ -91,6 +91,16 @@ the cause candidate and the next experiment.
   for auto-rotate. The UI can still change brightness through CoreBrightness/manual
   slider; observe whether the level moves with the sensor covered before assuming
   auto-brightness works. Auto-rotate is simply absent.
+- **Current state (2026-12-09, slpi21).** Patch 0167 takes the sensor PD through its
+  registry reads: both FastRPC listener sessions attach, the file server answers the
+  ADUX1050 and AK0991x config reads, and the DSP then dies in `irq150` — the kernel
+  handler for `sensors_pdc_irq_out[51]` — 17 ms after the last read, while the root
+  `next2` had nothing to deliver. A true power-off cold boot (slpi21) reproduced it at
+  the same offset after kernel start (+4.397 s vs +4.388/+4.288 s), so it is not stale
+  sensor state. The zero-arg `handle 0, sc 0` reverse call on the root listener handle
+  is a teardown artifact, not the cause. Next is a diagnostic build (full item 424,
+  other SMEM log items, last reverse call/raw `next2`) and a no-build PDC-51-to-GPIO
+  mapping; details and the slpi18/slpi19/slpi20 records are under this section.
 - **SLPI bring-up (2026-12-03).** Patch 0163 parameterizes the working ADSP
   transport (`hakios.adsp.c`) per board and adds a `slpi` entry selected by `slpi=1`:
   PAS 12, SMEM host 3, SMP2P items 430/481, crash reason 424, `/fw/slpi.mdt` +
@@ -457,22 +467,108 @@ the cause candidate and the next experiment.
   metadata size). The sensor metadata and slots moved to page-aligned
   offsets 0x81000/0x81400 so the DSP cannot mask the offset back to the
   root's page; the root's layout is unchanged.
-- **Next.** Build, then cold-run `slpi18` for at least 240 s:
-
-  ```
-  tools/cepheus-run.sh slpi18 -k work/boot/kernel-sensors/kernel.development.sweet \
-    -A work/boot/cepheus-amp.adt -G -s 240 \
-    -a "slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0" \
-    -g "adsp:|ssc:|fastrpc"
-  ```
-
-  Expect the sensor create to read payload 4096 from its own metadata:
-  `[pd 2] attached`, then `[pd 2] "adsp_default_listener" opened`,
-  `[pd 2] init2 done`, then its `stat`/`opendir`/`readdir`/`fread` calls,
-  with no b12 fault. If the open still returns `AEE_EINVALIDPROCESS`, test
-  the sensor PD's SMMU context next (CB3/`0x5a3` at `0x380000000`, root
-  unchanged), then 32-bit `remote_arg` metadata and an input buffer below
-  `0x80000000`.
+- **0167 tested (slpi18, 2026-12-09).** The cold run (kernel SHA-256
+  `88450fd4f847786691d4694c9851698978e3e622d2aa7b2a604da664e888d66a`)
+  opened the FastRPC channel at 33.106 s. Both groups attached on separate
+  threads (root 33.112 s, sensor 33.115 s), and the metadata-page fix worked:
+  the sensor create read its own payload 4096 (`[pd 2] attached`), the sensor
+  listener `"adsp_default_listener"` opened at 33.117 s, and `init2` finished
+  at 33.120 s. The sensor PD then made the registry calls (`fopen`, `stat`,
+  `opendir`, `readdir`, `fread`, `fclose`) from 33.120 s to 33.336 s; no
+  `AEE_EINVALIDPROCESS` and no b12 skel fault.
+- **The DSP dies in a kernel interrupt thread (slpi18).** At 33.337 s the
+  root session received a reverse call `handle 0, method 0, sc 0` (0 in, 0
+  out, 0 bytes, ctx `0xb06cf400` = the root listener's remote handle).
+  `handle 0` is `apps_remotectl` and method 0 is `apps_remotectl_open`, which
+  needs 2 in/2 out (the name buffer), so a zero-argument open is malformed;
+  the AP answered `FR_EBADPARM`. The DSP gave up 17 ms later, at 33.354 s,
+  with `EX:kernel:0x0:irq150:0xb9:PC=0xb0041c28`: process `kernel`, pid 0,
+  thread `irq150`, thread id `0xb9`, PC `0xb0041c28` = b07 offset `0x15c28`
+  (`jumpr r31`), the return slot of the `trap0(#0x27)` QuRT syscall gate at
+  `0x15c24`; b07 maps at `0xb002c000`. The fault is therefore inside a QuRT
+  syscall made by the kernel's interrupt thread for vector 150, not in the
+  sensor PD or the FastRPC listener.
+- **Vector 150 is `sensors_pdc_irq_out[51]` (confirmed).** The 175 names at
+  b13 `0x31b8` / b04 `0x1300a8` are a true vector table in vector order:
+  0 `slpc_l2vic_wake_irq`, 1 `qdsp6_isdb_irq`, 2-4 QTimer, 5
+  `qdsp6_etintreq`, 6 CTI, 7 `q6ss_ssc_wdog_irq`, 8 CPR, 9-21
+  `qupv3_sensor_gsi_irq_*`, 22 `iso_ahb_reqpend_irq`, 23-28
+  `qupv3_sensor_se_irq_*`, 29-44 Qtimer/RSC/SDC blocks, 45-52
+  `sensors_pdc_irq_out[75..82]`, 53-57 DSP error/prof/CCD/vsense, 58-89
+  `sdc_gpo[0..31]`, 90-94 SDC alarms/watchdogs, 95-102
+  `ccd_q6_irq[0..7]`, 103-173 PDC[0..74] minus 5/6/7/39, 174
+  `noc_obsMainFault`. The crashing thread is the handler for sensor PDC
+  line 51.
+- **slpi19 reproduced it exactly (2026-12-09, `cepheus-amp.adt`).** The
+  first launch had used the wrong ADT (`cepheus-hi.adt`); the rerun used
+  `-A work/boot/cepheus-amp.adt` and a cmdline identical to slpi18. The
+  channel/attach came later (root 57.227 s, sensor 57.230 s; opens 57.231 s,
+  registration 57.232-57.233 s, `init2` 57.234 s), but the sequence was the
+  same. The sensor PD read the ADUX1050 configs (130/90/550/93/241/938/624
+  bytes), then `ak0991x_0` (78), `ak0991x_0.mag` (131) and
+  `ak0991x_0.mag.config` (233); the last `fread` was at 57.453 s. It had not
+  yet read the accelerometer/gyro configs. The root `next2` had been blocked
+  since 57.235 s with nothing to deliver; at 57.453 s it was answered with
+  the same `handle 0, method 0, sc 0` sentinel (ctx `0xb06cf400`), 17 ms
+  before the same `EX:kernel:0x0:irq150:0xb9:PC=0xb0041c28` at 57.470 s.
+  The DSP restarted and was back at 62.837 s (9 services); the SSC UID
+  request still got no answer.
+- **slpi20 repeated it on a warm reset (2026-12-09).** Same kernel, ADT and
+  args as slpi19. The user confirmed this entry to fastboot was a warm cold,
+  not a true power-off, so it counts as another warm reset. The live capture
+  only starts when the USB network is up, at 34.260 s, already inside the
+  registry reads; from there the tail is the same: last `fread` 233 bytes
+  (`ak0991x_0.mag.config`) 34.286 s, zero-arg `handle 0, method 0, sc 0`
+  (ctx `0xb06cf400`) 34.288 s, DSP give-up 34.305 s with
+  `EX:kernel:0x0:irq150:0xb9:PC=0xb0041c28` — the same 17 ms gap. The log
+  then went silent at 79.029 s and the phone never returned to fastboot; the
+  runner was stopped, so slpi20 has no xnu ring. The true power-off result is
+  slpi21.
+- **slpi21 repeated it from a true cold boot (2026-12-09).** The user
+  power-cycled the phone and entered fastboot; same kernel, ADT and args.
+  The kernel `[ time]` base is an always-on counter that does not reset on
+  reboot (260.732 s at kernel start here, 28.966 s in slpi18, 53.182 s in
+  slpi19), so compare offsets: the channel/attach sequence ran 4.16-4.38 s
+  after kernel start and the DSP gave up at +4.397 s (slpi18 +4.388 s,
+  slpi19 +4.288 s). Root pd 0 attached 264.891, sensor pd 2 264.892;
+  listeners opened/registered/init2 264.894-264.897; the normal `apps_std`
+  reverse opens (method 0, 2 in/2 out, name `apps_std`) 264.898-264.900;
+  registry reads to 265.111 (last `fread` 233 bytes,
+  `ak0991x_0.mag.config`); zero-arg `handle 0, method 0, sc 0` (ctx
+  `0xb06cf3e0`, the root listener's registered handle) 265.112; give-up
+  265.129 with the same `EX:kernel:0x0:irq150:0xb9:PC=0xb0041c28`. The DSP
+  came back at 270.580 with 9 services; no second give-up through the end
+  of the log at 322.493. **Conclusion: the fault is deterministic in the
+  bring-up, not sensor state left across warm resets. PDC line 51's handler
+  or its wiring/config is the target.**
+- **The zero-arg call is probably post-mortem, not the cause.** It is the
+  only reply the root session ever got, and it arrived 218 ms after its
+  `next2` went out, at the same instant as the last sensor `fread` and 17 ms
+  before the SSR report. The vendor `listener_android.c` does call
+  `mod_table_invoke(handle, sc, args)` unconditionally and would also fail
+  `apps_remotectl_open` on 0 in/0 out, but a listener being torn down by the
+  dying kernel fits the timing better than a real queued call whose 41-byte
+  argument block vanished. Our `FR_EBADPARM` value `0x0e` is the correct
+  AP-side `AEE_EBADPARM` (`AEE_EOFFSET` is 0 off Hexagon), so the answer
+  value is not a suspect either.
+- **Next (build, ready).** 0168 is the diagnostic variant, logging only:
+  `xnu/patches/0168-cepheus-slpi-diag.patch` (SHA-256
+  `59b36cb561c30996e82f756361590f6fa6802ab1288ec8f7f8282ac1d0b8e329`,
+  on top of 0167). It (a) hex-dumps the full 256-byte item 424 and the
+  DSP-created SMEM items 608/611/613 (611 is the 4 KB one) at step 7 and at
+  the give-up, (b) logs the last reverse call each listener answered and any
+  nonzero invoke reply with its raw tail, and (c) leaves the zero-arg answer
+  semantics alone. It must be built from `main` (the GitHub workflow) and
+  the resulting kernel run as `slpi22`. Do not add SSR re-attach until the
+  trigger is known.
+- **Also worth checking without a build.** Map PDC line 51 to its sensor
+  GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by 17 ms, so
+  a DRDY/INT line enabled by the sensor PD is the first suspect. The vendor
+  configs give the DRI pins (read from `/vendor/etc/sensors/config` in TWRP):
+  AK0991x 119, ADUX1050 120, LSM6DS3C 9, TCS3701 120, VL53L1 26. IRQ 119 is
+  the first line to match against `sensors_pdc_irq_out[51]`. The SLPI DTB is
+  not in the split firmware (`slpi_cp.b00..b20` contain no FDT magic), so the
+  PDC line map has to come from the firmware's PDC config or a diagnostic run.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps

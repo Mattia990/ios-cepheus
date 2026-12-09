@@ -663,6 +663,12 @@ Of the ~81 original ios-sweet kernel patches:
   `sns_reg_config` paths, the version/control metadata, the `hw_platform`
   sysfs value, and all 171 registry and 43 config directory entries (including
   the `/mnt/vendor` registry path).
+- 0168 SLPI diagnostics (logging only): after a give-up, dump the full
+  256-byte crash-reason item 424 in hex and the items the DSP creates besides
+  SMP2P/GLINK (`608`, `611`, `613`; `611` is the 4 KB one), at step 7 and at
+  the give-up; log the last reverse call each listener answered (handle, `sc`,
+  in/out sizes, result) and any nonzero invoke reply with its raw tail. The
+  zero-argument answer semantics are unchanged.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

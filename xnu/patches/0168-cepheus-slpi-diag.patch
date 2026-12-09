@@ -1,0 +1,140 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index 0674f07..728c564 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -563,6 +563,45 @@ smem_item(uint32_t item, uint32_t *size)
+ 	return 0;
+ }
+ 
++/* (debug) hex-dump an item's first bytes; `at` is its offset in the mapped region. */
++static void
++smem_hex(uint32_t at, uint32_t size, const char *what, uint32_t cap)
++{
++	uint8_t bytes[16];
++	uint32_t n = size < cap ? size : cap;
++
++	printf("adsp: %u: %s (item offset %#x, %u bytes, first %u):\n", step, what, at, size, n);
++	for (uint32_t off = 0; off < n; off += (uint32_t)sizeof(bytes)) {
++		uint32_t m = n - off < (uint32_t)sizeof(bytes) ? n - off : (uint32_t)sizeof(bytes);
++		char line[sizeof(bytes) * 3 + 1];
++		int used = 0;
++
++		if (!smem_peek(at + off, bytes, m)) {
++			printf("adsp: %u:   %04x: (unreadable)\n", step, off);
++			break;
++		}
++		for (uint32_t i = 0; i < m; i++) {
++			used += snprintf(line + used, sizeof(line) - (size_t)used, "%s%02x", i ? " " : "", bytes[i]);
++		}
++		printf("adsp: %u:   %04x: %s\n", step, off, line);
++	}
++}
++
++/* (debug) the items the DSP makes besides SMP2P and GLINK; one of them may hold its log. */
++static void
++show_extra_items(void)
++{
++	static const uint32_t items[] = { 608, 611, 613 };
++
++	for (unsigned i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
++		uint32_t size = 0, at = smem_item(items[i], &size);
++
++		if (at != 0 && size != 0) {
++			smem_hex(at, size, "an item the DSP made", 4096);
++		}
++	}
++}
++
+ static void
+ show_partition(void)
+ {
+@@ -587,6 +626,7 @@ show_partition(void)
+ 		}
+ 		printf("adsp: %u:   items (bytes):%s\n", step, line);
+ 	}
++	show_extra_items();
+ }
+ 
+ /* ---- SMP2P ---------------------------------------------------------------------------------------- */
+@@ -681,15 +721,17 @@ show_crash_reason(void)
+ 
+ 	if (at == 0 || size == 0) {
+ 		printf("adsp: %u: item %u, the DSP's last words: not there\n", step, ITEM_CRASH_REASON);
+-		return;
+-	}
+-	bzero(text, sizeof(text));
+-	smem_peek(at, text, size < sizeof(text) - 1 ? size : sizeof(text) - 1);
+-	if (text[0] == 0) {
+-		printf("adsp: %u: item %u, the DSP's last words (%u bytes): none\n", step, ITEM_CRASH_REASON, size);
+ 	} else {
+-		printf("adsp: %u: THE AUDIO DSP'S LAST WORDS (item %u, %u bytes): \"%s\"\n", step, ITEM_CRASH_REASON, size, text);
++		bzero(text, sizeof(text));
++		smem_peek(at, text, size < sizeof(text) - 1 ? size : sizeof(text) - 1);
++		if (text[0] == 0) {
++			printf("adsp: %u: item %u, the DSP's last words (%u bytes): none\n", step, ITEM_CRASH_REASON, size);
++		} else {
++			printf("adsp: %u: THE AUDIO DSP'S LAST WORDS (item %u, %u bytes): \"%s\"\n", step, ITEM_CRASH_REASON, size, text);
++		}
++		smem_hex(at, size, "the DSP's last words, hex", 256);
+ 	}
++	show_extra_items();
+ }
+ 
+ /* ---- the doorbells, and the mailbox to the always-on processor (hakios.wifi.c, steps 2 and 7) ------ */
+@@ -3469,6 +3511,9 @@ struct fr_session {
+ 	uint32_t meta, slots;               /* (its metadata and four small argument buffers, offsets in the megabyte) */
+ 	uint32_t prev, bufs;                /* (the previous call's reply, and the DSP's next call) */
+ 	uint64_t pending;
++	uint32_t last_handle, last_sc;      /* (debug: the invoke the pending context belongs to) */
++	uint32_t rv_handle, rv_sc, rv_in, rv_out;   /* (debug: the last reverse call answered) */
++	int rv_result;
+ 	volatile bool answered;
+ 	volatile int answer;
+ };
+@@ -3804,6 +3849,8 @@ fr_invoke(struct fr_session *s, uint32_t handle, uint32_t sc, struct fr_arg *arg
+ 	ctx = fastrpc.seq << 4 | s->pd;
+ 	s->pending = ctx;
+ 	s->answered = false;
++	s->last_handle = handle;
++	s->last_sc = sc;
+ 	lck_mtx_unlock(&fastrpc_lock);
+ 	fr_metadata(s, args, n);
+ 	for (uint32_t i = 0; i < n; i++) {
+@@ -3876,6 +3923,8 @@ fr_invoke(struct fr_session *s, uint32_t handle, uint32_t sc, struct fr_arg *arg
+ 	} else {
+ 		printf("adsp: fastrpc: [pd %u] stopping; handle %#x sc %#x is left unanswered\n", s->pd, handle, sc);
+ 	}
++	printf("adsp: fastrpc: [pd %u] the last reverse call answered was handle %#x sc %#x: %u in, %u out, result %#x\n",
++	    s->pd, s->rv_handle, s->rv_sc, s->rv_in, s->rv_out, (uint32_t)s->rv_result);
+ 	return -1;
+ }
+ 
+@@ -3897,6 +3946,14 @@ fastrpc_input(const uint8_t *data, uint32_t length)
+ 
+ 		waiting[i] = s->pending;
+ 		if (s->pending != 0 && (rsp.ctx & ~3ull) == (s->pending & ~3ull)) {
++			if (rsp.retval != 0) {
++				printf("adsp: fastrpc: [pd %u] reply to handle %#x sc %#x (ctx %#llx): retval %#x, %u bytes\n",
++				    s->pd, s->last_handle, s->last_sc, (unsigned long long)rsp.ctx, (uint32_t)rsp.retval,
++				    length);
++				if (length > sizeof(rsp)) {
++					fr_hex(data + sizeof(rsp), (uint32_t)(length - sizeof(rsp)));
++				}
++			}
+ 			s->answer = rsp.retval;
+ 			s->answered = true;
+ 			wakeup((void *)&s->answered);
+@@ -4688,6 +4745,13 @@ fr_next2_loop(struct fr_session *s)
+ 		if (prev_result != 0) {
+ 			prev_len = 0;   /* (as AOSP's listener: an answer that failed carries no output buffers) */
+ 		}
++		s->rv_handle = nout.handle;
++		s->rv_sc = nout.sc;
++		s->rv_in = inlen;
++		s->rv_out = prev_len;
++		s->rv_result = prev_result;
++		printf("adsp: fastrpc: [pd %u] answered ctx %#x with %#x (%u bytes out)\n", s->pd, nout.ctx,
++		    (uint32_t)prev_result, prev_len);
+ 	}
+ }
+ 
