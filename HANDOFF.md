@@ -105,15 +105,20 @@ the cause candidate and the next experiment.
   cover/uncover over 8.8-1543.9 lux. Every body was the expected 16 bytes
   `0a 0c` + three packed floats + `10 03`; the 15 re-arms were harmless.
   The user rebooted to fastboot by hand at ~169 s (no crash). The ALS is
-  now proven end to end in the kernel. Next: publish the lux for userspace
-  auto-brightness, extend step 11 with the accelerometer/rotation stream,
-  and revisit `proximity` (it is not blocking the ALS). `fr169=2` is not
-  the policy: slpi26's re-arm fatal'd the DSP 17 ms later.
+  now proven end to end in the kernel. 0174 (in the tree, not built) adds
+  the accelerometer under `cepheusaccel=1`: it discovers the sensor, reads
+  its attributes, enables it continuously at the attribute rate capped to
+  50 Hz, and decodes 1025 `SscAccelerometerResponse` (packed or unpacked
+  X/Y/Z). Next: the `xnu` workflow, then slpi31 with `cepheusalsprox=0
+  cepheusalsrearm=0 cepheusaccel=1` and the phone tilted after the enable;
+  then publish the lux and axes to userspace, and revisit `proximity` (not
+  blocking the ALS). `fr169=2` is not the policy: slpi26's re-arm fatal'd
+  the DSP 17 ms later.
 - **Observation.** The kernel publishes the fake `AppleARMBacklight` and drives the panel
-  DCS `0x51`; the panel brightness path exists. There is **no** ambient-light or
-  accelerometer driver in the tree. The live DTB exposes no AP-side ALS/accelerometer
-  nodes, and the kernel has no SSC/SLPI sensor client yet (patch 0163 stages the SLPI
-  boot; see below).
+  DCS `0x51`; the panel brightness path exists. There was **no** ambient-light or
+  accelerometer driver in the tree, and the live DTB exposes no AP-side
+  ALS/accelerometer nodes: the sensors hang off the SLPI, so the client lives in
+  `hakios.adsp.c` (patches 0170-0174; see below).
 - **Consequence.** iOS still has no lux input for auto-brightness: the SSC ALS
   now delivers real measurements inside the kernel (slpi30), but nothing
   publishes them to userspace yet, and corebrightnessd/backboardd have no
@@ -736,7 +741,7 @@ the cause candidate and the next experiment.
   `a85fb4a82e524b0350bb56d9653ab284f16cf90f8dd392cb86e57b36789897dc`
   (built by the `xnu` workflow); prox discovery failed in slpi29b, but the
   ALS stream itself advertises DRI 1 and reported.
-- **0173 decodes the packed light response (in the tree, not built).**
+- **0173 decodes the packed light response (built and run as slpi30).**
   `xnu/patches/0173-cepheus-slpi-ssc-als-packed.patch` (SHA-256
   `bbc3770410798a464e65399dbb173e70549124c6f7d2102922f15e637c05480d`)
   accepts field 1 as packed floats (wire 2) as well as unpacked (wire 5),
@@ -744,8 +749,21 @@ the cause candidate and the next experiment.
   each response body's msg_id/UID/length and bytes; a 769 body with no
   discovered prox UID is parsed as proximity under debug. The host test
   includes a 54-byte packed fixture (1.0/2.0/3.0 -> 1000 m-lux, 3
-  intensities) and passes; the file passes kernel `-fsyntax-only`. Next
-  boot is slpi30.
+  intensities) and passes; the file passes kernel `-fsyntax-only`. slpi30
+  then decoded 285 real reports (see the state above).
+- **0174 adds the accelerometer (in the tree, not built).**
+  `xnu/patches/0174-cepheus-slpi-ssc-accelerometer.patch` (SHA-256
+  `666e88f404456abb011a4b5d8c7c7e81bae7868b258f702d3a13b0cbfafdd2d1`)
+  gives the ALS and the accelerometer dedicated UIDs so the second
+  discovery cannot steal the first sensor's dispatch, discovers
+  `"accelerometer"` under `cepheusaccel=1`, reads its attributes, and
+  enables it: continuous (513) with `SscEnableConfigRequest.sample_rate`
+  taken from attribute 6, capped to 50 Hz (50 Hz fallback), or on-change
+  (514) if its stream type says so. Measurements (1025) are decoded as
+  `SscAccelerometerResponse` (packed or unpacked X/Y/Z floats plus
+  accuracy) and printed in milli-m/s2. The host test covers discovery,
+  attributes (`lsm6ds3c`, 50 Hz, stream 0) and two packed measurements;
+  the file passes kernel `-fsyntax-only`. Next boot is slpi31.
 - **Also worth checking without a build.** Map sensor PDC output 25 to its
   source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
   17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.

@@ -1,0 +1,260 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index 0752a3a..300b49e 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -5161,6 +5161,9 @@ static uint32_t ssc_dri = 1;
+ static uint32_t ssc_prox_answered;
+ static uint64_t ssc_prox_low, ssc_prox_high;
+ static uint32_t ssc_prox_reports;
++static uint64_t ssc_als_low, ssc_als_high;
++static uint64_t ssc_accel_low, ssc_accel_high;
++static uint32_t ssc_accel_reports;
+ static uint32_t ssc_debug;
+ 
+ static void
+@@ -5661,6 +5664,66 @@ ssc_measurement_parse(const uint8_t *data, uint32_t length)
+ 	}
+ }
+ 
++/* SscAccelerometerResponse: repeated float acceleration (X, Y, Z), accuracy. */
++static void
++ssc_accelerometer_parse(const uint8_t *data, uint32_t length)
++{
++	struct ssc_pb b = { data, data + length };
++	float axis[3] = { 0.0f, 0.0f, 0.0f };
++	uint32_t n = 0;
++	int32_t accuracy = -1;
++
++	while (b.p < b.end) {
++		uint32_t field, wire;
++
++		if (!ssc_pb_tag(&b, &field, &wire)) {
++			break;
++		}
++		if (field == 1 && wire == 5 && b.end - b.p >= 4) {
++			if (n < 3) {
++				axis[n] = ssc_pb_float(b.p);
++			}
++			n++;
++			b.p += 4;
++		} else if (field == 1 && wire == 2) {
++			/* (some firmware packs the three axes: 0a 0c then three floats) */
++			const uint8_t *v;
++			uint32_t vn;
++
++			if (!ssc_pb_bytes(&b, wire, &v, &vn)) {
++				break;
++			}
++			for (uint32_t at = 0; at + 4 <= vn; at += 4) {
++				if (n < 3) {
++					axis[n] = ssc_pb_float(v + at);
++				}
++				n++;
++			}
++		} else if (field == 2 && wire == 0) {
++			uint64_t value;
++
++			if (!ssc_pb_varint(&b, &value)) {
++				break;
++			}
++			accuracy = (int32_t)value;
++		} else if (!ssc_pb_skip(&b, wire)) {
++			break;
++		}
++	}
++	if (n >= 3) {
++		int x = (int)(axis[0] * 1000.0f + (axis[0] < 0.0f ? -0.5f : 0.5f));
++		int y = (int)(axis[1] * 1000.0f + (axis[1] < 0.0f ? -0.5f : 0.5f));
++		int z = (int)(axis[2] * 1000.0f + (axis[2] < 0.0f ? -0.5f : 0.5f));
++
++		ssc_accel_reports++;
++		printf("adsp: ssc: accelerometer %d/%d/%d mm/s2 (accuracy %d), %u reports\n", x, y, z,
++		    accuracy, ssc_accel_reports);
++	} else if (ssc_debug != 0) {
++		printf("adsp: ssc: accelerometer response has %u axes (%u bytes)\n", n, length);
++		ssc_log_protobuf(data, length);
++	}
++}
++
+ /* SscProximityResponse: near, distance and accuracy, all int32. */
+ static void
+ ssc_proximity_parse(const uint8_t *data, uint32_t length)
+@@ -5732,7 +5795,14 @@ ssc_handle_body(uint64_t uid_low, uint64_t uid_high, const uint8_t *data, uint32
+ 		os_atomic_store(&ssc_prox_answered, 1, release);
+ 		return;
+ 	}
+-	if (msg_id == SSC_MSG_ENABLE_RESPONSE && uid_low == ssc_suid_low && uid_high == ssc_suid_high) {
++	if (msg_id == SSC_MSG_ENABLE_RESPONSE && ssc_accel_low != 0 && uid_low == ssc_accel_low &&
++	    uid_high == ssc_accel_high) {
++		printf("adsp: ssc: the accelerometer is enabled\n");
++		os_atomic_store(&ssc_enable_answered, 1, release);
++		return;
++	}
++	if (msg_id == SSC_MSG_ENABLE_RESPONSE && ssc_als_low != 0 && uid_low == ssc_als_low &&
++	    uid_high == ssc_als_high) {
+ 		printf("adsp: ssc: the ambient light sensor is enabled\n");
+ 		os_atomic_store(&ssc_enable_answered, 1, release);
+ 		return;
+@@ -5769,7 +5839,9 @@ ssc_handle_body(uint64_t uid_low, uint64_t uid_high, const uint8_t *data, uint32
+ 		}
+ 		return;
+ 	}
+-	if (msg_id == SSC_MSG_ATTR_RESPONSE && uid_low == ssc_suid_low && uid_high == ssc_suid_high) {
++	if (msg_id == SSC_MSG_ATTR_RESPONSE &&
++	    ((ssc_als_low != 0 && uid_low == ssc_als_low && uid_high == ssc_als_high) ||
++	     (ssc_accel_low != 0 && uid_low == ssc_accel_low && uid_high == ssc_accel_high))) {
+ 		ssc_attr_parse(msg, msg_length);
+ 		printf("adsp: ssc: attributes: name \"%s\", stream %u, rate %u.%03u Hz, available %u, DRI %u\n",
+ 		    ssc_sensor_name, ssc_stream_type, ssc_sample_rate_milli / 1000, ssc_sample_rate_milli % 1000,
+@@ -5777,10 +5849,16 @@ ssc_handle_body(uint64_t uid_low, uint64_t uid_high, const uint8_t *data, uint32
+ 		os_atomic_store(&ssc_attrs_ready, 1, release);
+ 		return;
+ 	}
+-	if (msg_id == SSC_MSG_MEASUREMENT && uid_low == ssc_suid_low && uid_high == ssc_suid_high) {
++	if (msg_id == SSC_MSG_MEASUREMENT && ssc_als_low != 0 && uid_low == ssc_als_low &&
++	    uid_high == ssc_als_high) {
+ 		ssc_measurement_parse(msg, msg_length);
+ 		return;
+ 	}
++	if (msg_id == SSC_MSG_MEASUREMENT && ssc_accel_low != 0 && uid_low == ssc_accel_low &&
++	    uid_high == ssc_accel_high) {
++		ssc_accelerometer_parse(msg, msg_length);
++		return;
++	}
+ 	if (msg_id == SSC_MSG_PROXIMITY) {
+ 		if (ssc_prox_low == 0 && ssc_debug != 0) {
+ 			printf("adsp: ssc: proximity body for UID %#llx %#llx\n", (unsigned long long)uid_low,
+@@ -5963,7 +6041,7 @@ step_ssc(void)
+ {
+ 	uint8_t body[80];
+ 	uint32_t node = 0, port = 0, length, tries, rate_milli;
+-	uint32_t prox_on = 0, rearm_ms = 0;
++	uint32_t prox_on = 0, rearm_ms = 0, accel_on = 0;
+ 	uint64_t began;
+ 
+ 	if (!glink.channel[CHANNEL_QRTR].open) {
+@@ -5992,6 +6070,7 @@ step_ssc(void)
+ 	PE_parse_boot_argn("cepheusalsprox", &prox_on, sizeof(prox_on));
+ 	PE_parse_boot_argn("cepheusalsrearm", &rearm_ms, sizeof(rearm_ms));
+ 	PE_parse_boot_argn("cepheussensorsdebug", &ssc_debug, sizeof(ssc_debug));
++	PE_parse_boot_argn("cepheusaccel", &accel_on, sizeof(accel_on));
+ 
+ 	/*
+ 	 * libssc's service-ready probe first: the sensor core answers a SUID request for "registry"
+@@ -6066,13 +6145,15 @@ step_ssc(void)
+ 		printf("adsp: %u: no ambient light sensor was announced after 30 s\n", step);
+ 		return true;
+ 	}
++	ssc_als_low = ssc_suid_low;
++	ssc_als_high = ssc_suid_high;
+ 
+ 	ssc_sensor_name[0] = 0;
+ 	os_atomic_store(&ssc_attrs_ready, 0, relaxed);
+ 	uint32_t n = 0;
+ 	pb_tag(body, &n, 2, 0);
+ 	pb_varint(body, &n, 0);                         /* enable_updates = false */
+-	if (!ssc_send(0x300, ssc_suid_low, ssc_suid_high, SSC_MSG_ATTR_REQUEST, body, n)) {
++	if (!ssc_send(0x300, ssc_als_low, ssc_als_high, SSC_MSG_ATTR_REQUEST, body, n)) {
+ 		printf("adsp: %u: the attribute request did not go\n", step);
+ 		return true;
+ 	}
+@@ -6091,11 +6172,11 @@ step_ssc(void)
+ 		rate_milli = ssc_sample_rate_milli != 0 ? ssc_sample_rate_milli : 5000;
+ 		rate.value = (float)rate_milli / 1000.0f;
+ 		pb_fixed32(body, &n, 1, rate.bits);
+-		length = ssc_send(0x400, ssc_suid_low, ssc_suid_high, SSC_MSG_ENABLE_CONTINUOUS, body, n);
++		length = ssc_send(0x400, ssc_als_low, ssc_als_high, SSC_MSG_ENABLE_CONTINUOUS, body, n);
+ 		printf("adsp: %u: enabling the ambient light sensor continuously at %u.%03u Hz\n", step,
+ 		    rate_milli / 1000, rate_milli % 1000);
+ 	} else {
+-		length = ssc_send(0x400, ssc_suid_low, ssc_suid_high, SSC_MSG_ENABLE_ON_CHANGE, NULL, 0);
++		length = ssc_send(0x400, ssc_als_low, ssc_als_high, SSC_MSG_ENABLE_ON_CHANGE, NULL, 0);
+ 		printf("adsp: %u: enabling the ambient light sensor on change\n", step);
+ 	}
+ 	if (!length) {
+@@ -6107,6 +6188,67 @@ step_ssc(void)
+ 	} else {
+ 		printf("adsp: %u: no enable answer after 3 s; measurements may still arrive\n", step);
+ 	}
++	if (accel_on) {
++		strlcpy(ssc_wait_type, "accelerometer", sizeof(ssc_wait_type));
++		for (tries = 0; tries < 10; tries++) {
++			os_atomic_store(&ssc_suid_ready, 0, relaxed);
++			length = ssc_suid_request(body, "accelerometer");
++			if (!ssc_send(0x600 + tries, SSC_UID_PLACEHOLDER, SSC_UID_PLACEHOLDER, SSC_MSG_SUID_REQUEST, body, length)) {
++				printf("adsp: %u: the accelerometer SUID request did not go\n", step);
++				break;
++			}
++			if (ssc_wait_flag(&ssc_suid_ready, 1000)) {
++				ssc_accel_low = ssc_suid_low;
++				ssc_accel_high = ssc_suid_high;
++				break;
++			}
++		}
++		if (ssc_accel_low == 0) {
++			printf("adsp: %u: no accelerometer sensor after 10 s\n", step);
++		} else {
++			ssc_sensor_name[0] = 0;
++			ssc_stream_type = 1;
++			ssc_sample_rate_milli = 0;
++			ssc_available = 1;
++			os_atomic_store(&ssc_attrs_ready, 0, relaxed);
++			n = 0;
++			pb_tag(body, &n, 2, 0);
++			pb_varint(body, &n, 0);
++			if (!ssc_send(0x700, ssc_accel_low, ssc_accel_high, SSC_MSG_ATTR_REQUEST, body, n)) {
++				printf("adsp: %u: the accelerometer attribute request did not go\n", step);
++			} else if (!ssc_wait_flag(&ssc_attrs_ready, 3000)) {
++				printf("adsp: %u: no accelerometer attribute answer after 3 s\n", step);
++			}
++			os_atomic_store(&ssc_enable_answered, 0, relaxed);
++			n = 0;
++			if (ssc_stream_type == 0) {
++				union {
++					float value;
++					uint32_t bits;
++				} rate;
++
++				rate_milli = ssc_sample_rate_milli != 0 ? ssc_sample_rate_milli : 50000;
++				if (rate_milli > 50000) {
++					rate_milli = 50000;
++				}
++				rate.value = (float)rate_milli / 1000.0f;
++				pb_fixed32(body, &n, 1, rate.bits);
++				length = ssc_send(0x780, ssc_accel_low, ssc_accel_high, SSC_MSG_ENABLE_CONTINUOUS, body, n);
++				printf("adsp: %u: enabling the accelerometer continuously at %u.%03u Hz\n", step,
++				    rate_milli / 1000, rate_milli % 1000);
++			} else {
++				length = ssc_send(0x780, ssc_accel_low, ssc_accel_high, SSC_MSG_ENABLE_ON_CHANGE, NULL, 0);
++				printf("adsp: %u: enabling the accelerometer on change\n", step);
++			}
++			if (!length) {
++				printf("adsp: %u: the accelerometer enable request did not go\n", step);
++			} else if (ssc_wait_flag(&ssc_enable_answered, 3000)) {
++				printf("adsp: %u: the accelerometer is enabled\n", step);
++			} else {
++				printf("adsp: %u: no accelerometer enable answer after 3 s; measurements may still arrive\n", step);
++			}
++		}
++	}
+ 	if (rearm_ms != 0) {
+ 		/*
+ 		 * Some non-DRI light sensors send one sample per enable (the TCS3530 workaround in
+@@ -6115,13 +6257,13 @@ step_ssc(void)
+ 		 */
+ 		for (uint32_t i = 0; i < 15; i++) {
+ 			sleep_ms(rearm_ms);
+-			ssc_send(0x500 + i * 2, ssc_suid_low, ssc_suid_high, SSC_MSG_DISABLE_REPORT, NULL, 0);
+-			ssc_send(0x501 + i * 2, ssc_suid_low, ssc_suid_high, SSC_MSG_ENABLE_ON_CHANGE, NULL, 0);
++			ssc_send(0x500 + i * 2, ssc_als_low, ssc_als_high, SSC_MSG_DISABLE_REPORT, NULL, 0);
++			ssc_send(0x501 + i * 2, ssc_als_low, ssc_als_high, SSC_MSG_ENABLE_ON_CHANGE, NULL, 0);
+ 			printf("adsp: %u: re-armed the ambient light sensor (%u)\n", step, i + 1);
+ 		}
+ 	}
+-	printf("adsp: %u: the ambient light sensor sent %u reports, the proximity sensor %u\n", step,
+-	    ssc_measurements, ssc_prox_reports);
++	printf("adsp: %u: the ambient light sensor sent %u reports, the proximity sensor %u, the accelerometer %u\n",
++	    step, ssc_measurements, ssc_prox_reports, ssc_accel_reports);
+ 	return true;
+ }
+ 

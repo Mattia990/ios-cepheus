@@ -848,6 +848,22 @@ Of the ~81 original ios-sweet kernel patches:
   (built by the `xnu` workflow). The ALS is now proven end to end; iOS
   still has no consumers for it, so userspace exposure is the next sensor
   task, then accelerometer/rotation.
+- 0174 (on top of 0173): the ALS and the accelerometer get dedicated UIDs
+  (`ssc_als_*`/`ssc_accel_*`) because discovering a second sensor reuses
+  the scratch `ssc_suid_*` that the ALS dispatch had relied on. Step 11
+  discovers `"accelerometer"` under `cepheusaccel=1`, requests its
+  attributes, and enables it: continuous (513) with
+  `SscEnableConfigRequest.sample_rate` from attribute 6, capped to 50 Hz
+  (50 Hz fallback), or on-change (514) if its stream type says so. The
+  1025 `SscAccelerometerResponse` (field 1 packed or unpacked X/Y/Z
+  floats, field 2 accuracy) is decoded and printed in milli-m/s2. The
+  host test covers discovery, attributes (`lsm6ds3c`, 50 Hz, stream 0,
+  available 1, DRI 1) and two packed measurements; the file passes kernel
+  `-fsyntax-only`. Patch SHA-256
+  `666e88f404456abb011a4b5d8c7c7e81bae7868b258f702d3a13b0cbfafdd2d1`.
+  Next: the `xnu` workflow, then slpi31 with `cepheusalsprox=0
+  cepheusalsrearm=0 cepheusaccel=1 cepheussensorsdebug=1`, tilting the
+  phone after the accelerometer is enabled.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the
