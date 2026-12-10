@@ -832,6 +832,22 @@ Of the ~81 original ios-sweet kernel patches:
   (1.0/2.0/3.0 -> 1000 m-lux, 3 intensities) and passes; kernel
   `-fsyntax-only` exits 0. Patch SHA-256
   `bbc3770410798a464e65399dbb173e70549124c6f7d2102922f15e637c05480d`.
+- 2026-12-10 slpi30 (0173, cold boot into fastboot): step 11 started at
+  79.966 s. `proximity` never appeared -- the registry answered with the
+  placeholder UID for the whole 10 s discovery -- so the ALS alone was
+  enabled at 93.983 s right after its UID/attributes (93.980:
+  `tcs3701, stream 1, rate 0.000 Hz, available 1, DRI 1`). The first 1025
+  report arrived 177 ms later (94.160: 125.100 lux, accuracy 3, 3
+  intensities), and 285 reports followed through 168.667 s, tracking the
+  user's cover/uncover over 8.8-1543.9 lux. All 285 decoded bodies were
+  16 bytes as predicted (`0a 0c` + three packed floats + `10 03`). The 15
+  re-arms (98.985-126.998 s) were harmless. The user rebooted to fastboot
+  by hand at ~169 s; no crash, no watchdog, no fastboot "rescue" data.
+  Kernel SHA-256
+  `8cad90564596fb59da7621c1f3e8c8e281f273d8222bae3250ffbfb7dbb3baed`
+  (built by the `xnu` workflow). The ALS is now proven end to end; iOS
+  still has no consumers for it, so userspace exposure is the next sensor
+  task, then accelerometer/rotation.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

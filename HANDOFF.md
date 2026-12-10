@@ -96,20 +96,30 @@ the cause candidate and the next experiment.
   1025 and a 16-byte packed light message (`0a 0c` + three floats +
   accuracy), which the wire-5-only parser silently dropped. 0173 decodes
   packed intensities and dumps each body under `cepheussensorsdebug=1`.
-  Next: the `xnu` workflow, then slpi30 with `slpi=1 fr169=1
-  cepheuscharger=9 sweetusb=2 sweetmtl=2 battmgr=0 cepheusalsprox=1
-  cepheusalsrearm=2000 cepheussensorsdebug=1` and the display-safe touch
-  args, covering the top edge after ~30 s. `fr169=2` is not the policy:
-  slpi26's re-arm fatal'd the DSP 17 ms later.
+  0173 was built (kernel SHA-256
+  `8cad90564596fb59da7621c1f3e8c8e281f273d8222bae3250ffbfb7dbb3baed`)
+  and run as slpi30 (cold boot): `proximity` was still absent from the
+  registry after the 10 s discovery, so the ALS was enabled alone at
+  93.983 s; the first 1025 report came 177 ms later (125.100 lux, accuracy
+  3) and 285 reports followed through 168.667 s, tracking the user's
+  cover/uncover over 8.8-1543.9 lux. Every body was the expected 16 bytes
+  `0a 0c` + three packed floats + `10 03`; the 15 re-arms were harmless.
+  The user rebooted to fastboot by hand at ~169 s (no crash). The ALS is
+  now proven end to end in the kernel. Next: publish the lux for userspace
+  auto-brightness, extend step 11 with the accelerometer/rotation stream,
+  and revisit `proximity` (it is not blocking the ALS). `fr169=2` is not
+  the policy: slpi26's re-arm fatal'd the DSP 17 ms later.
 - **Observation.** The kernel publishes the fake `AppleARMBacklight` and drives the panel
   DCS `0x51`; the panel brightness path exists. There is **no** ambient-light or
   accelerometer driver in the tree. The live DTB exposes no AP-side ALS/accelerometer
   nodes, and the kernel has no SSC/SLPI sensor client yet (patch 0163 stages the SLPI
   boot; see below).
-- **Consequence.** iOS has no lux input for auto-brightness and no accelerometer events
-  for auto-rotate. The UI can still change brightness through CoreBrightness/manual
-  slider; observe whether the level moves with the sensor covered before assuming
-  auto-brightness works. Auto-rotate is simply absent.
+- **Consequence.** iOS still has no lux input for auto-brightness: the SSC ALS
+  now delivers real measurements inside the kernel (slpi30), but nothing
+  publishes them to userspace yet, and corebrightnessd/backboardd have no
+  HID/IOKit events to consume. Auto-rotate is still absent (no accelerometer
+  stream or events). The UI can still change brightness through
+  CoreBrightness/manual slider.
 - **Current state (2026-12-10, slpi22).** Patch 0167 takes the sensor PD through its
   registry reads: both FastRPC listener sessions attach, the file server answers the
   ADUX1050 and AK0991x config reads, and the DSP then dies in `irq150` — the handler
