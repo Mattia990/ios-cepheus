@@ -699,6 +699,25 @@ Of the ~81 original ios-sweet kernel patches:
   `fr169=2` answers the empty call 0 and re-arms; `fr169=3` answers it as
   before and delays the re-arm by 200 ms. Untouched replies re-arm without an
   answer in modes 2 and 3. The first run is `slpi23` with `fr169=1`.
+- 2026-12-10 slpi23 (0169, kernel `a8e2b9a4…`, cold boot, `fr169=1`): the
+  root `next2` (ctx `0x90`) returned retval 0 after 289 ms with the 16-byte
+  output still `a5`, i.e. the DSP wrote nothing. **The slpi22 zero-arg call
+  was the stale slot-2 `remotectl_open` reply (`{0xb06cf3f0, 0}`), not a
+  call.** With `fr169=1` the root listener stopped without answering or
+  re-arming and the DSP did not hit the `!th->lmsg.pending` assertion. pd 2
+  carried on, then opened
+  `/sys/class/backlight/panel0-backlight/max_brightness` (method 19, 5 in /
+  1 out) and got `FR_EFOPEN` four times; after the fourth answer the next
+  `next2` (ctx `0x652`, 89.523 s) was never completed — the sensor PD stopped
+  polling but the DSP did not abort. TWRP's copy of that file is `2047\n`.
+- 0170 (on top of 0168+0169): serves `max_brightness` = `2047\n` and
+  `brightness` = `200\n` for `/sys/class/backlight/` from the apps_std file
+  server (the TCS3701 reads both to pick its high/low brightness sampling
+  algorithm; 200 is the DCS level for backboardd's boot 16.16
+  `backlight-level` 6369). `kind 3` keeps them out of the registry/config
+  directory listings. Patch SHA-256
+  `7269921fe7aaf88b8043386c2fa3d0af39a1208866ca92c56f4f6013f1e8969e`.
+  Next run `slpi24` with `fr169=1`.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

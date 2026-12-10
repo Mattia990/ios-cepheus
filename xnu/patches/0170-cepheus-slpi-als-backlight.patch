@@ -1,0 +1,50 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index f864852..8bba307 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -4039,6 +4039,30 @@ fr_basename(const char *path)
+ 	return base;
+ }
+ 
++/*
++ * (0170) The TCS3701's ambient light driver reads
++ * /sys/class/backlight/panel0-backlight/{max_brightness,brightness} through
++ * apps_std to pick its high/low brightness sampling algorithm.  There is no
++ * /sys on this side.  max_brightness is the panel's 2047 (TWRP); brightness
++ * is 200, the DCS level for the 16.16 backlight-level 6369 backboardd sets
++ * at boot (2 + 6369 * 2045 / 65536).  Make it dynamic once the ALS work
++ * starts.
++ */
++static const uint8_t fr_backlight_max[] = { '2', '0', '4', '7', '\n' };
++static const uint8_t fr_backlight_cur[] = { '2', '0', '0', '\n' };
++static const struct fr_file fr_backlight_max_file = {
++	.name = "max_brightness",
++	.data = fr_backlight_max,
++	.size = sizeof(fr_backlight_max),
++	.kind = 3,
++};
++static const struct fr_file fr_backlight_cur_file = {
++	.name = "brightness",
++	.data = fr_backlight_cur,
++	.size = sizeof(fr_backlight_cur),
++	.kind = 3,
++};
++
+ /*
+  * The DSP builds paths from its own cwd ("./lowi//lowi_lp.conf") and also uses
+  * absolute ones.  The registry's sns_reg_config JSON and the vendor's version=5
+@@ -4052,6 +4076,14 @@ fr_find(const char *path)
+ 	const struct fr_file *fallback = NULL;
+ 	bool vendor = strnstr(path, "/vendor/etc/sensors/", strlen(path)) != NULL;
+ 
++	if (strnstr(path, "/sys/class/backlight/", strlen(path)) != NULL) {
++		if (strcmp(base, "max_brightness") == 0) {
++			return &fr_backlight_max_file;
++		}
++		if (strcmp(base, "brightness") == 0) {
++			return &fr_backlight_cur_file;
++		}
++	}
+ 	for (uint32_t i = 0; i < FR_NFILES; i++) {
+ 		if (strcmp(fr_files[i].name, base) != 0) {
+ 			continue;

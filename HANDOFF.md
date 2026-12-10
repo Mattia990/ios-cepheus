@@ -576,33 +576,33 @@ the cause candidate and the next experiment.
   invalid storage access are the termination path, not the initiating fault.
   So a FastRPC listener message was enqueued while `th->lmsg.pending` was
   still set; vector 150 is where the DSP delivered its own abort.
-- **The zero-arg call is the root `next2`'s only reply (slpi22).** At
-  240.011 s the root `next2` returned a call `handle 0, method 0, sc 0`
-  (0 in, 0 out, 0 bytes) with ctx `0xb06cf3f0` — the root listener handle
-  that `remotectl_open("adsp_default_listener")` had returned. The AP
-  answered `FR_EBADPARM` and re-armed `next2` (ctx `0xa0`) in the same
-  millisecond; the DSP gave up 17 ms later. There are two readings: a real
-  teardown `apps_remotectl_open` with an empty name (the open-source
-  hexagonrpc listener also answers `AEE_EBADPARM` for a 0-arg open, but
-  `run_fastrpc_listener` then breaks out of its loop instead of re-arming),
-  or a no-call completion whose output slot was not written. The second is
-  possible because `0xb06cf3f0` is also exactly the stale content of the
-  next2 output slot: the root `remotectl_open` wrote `{handle, error}` =
-  `{0xb06cf3f0, 0}` at slot 2 (`0x600`), which the next2 reuses. Our
-  `FR_EBADPARM` value `0x0e` is the correct AP-side `AEE_EBADPARM`
-  (`AEE_EOFFSET` is 0 off Hexagon).
-- **Next (0169, ready to build).** `xnu/patches/0169-cepheus-slpi-next2.patch`
-  (SHA-256 `32699419175961c5b78811d037a4da4902eaf0148a3c8dedcb74c83d29312920`,
-  on top of 0168) makes the next2 reply observable: before each invoke it
-  fills the 16-byte next2 output slot with a `0xa5` poison and cleans it to
-  memory, then logs the `nin` scalars, the reply length/retval, the raw
-  16-byte output and whether the DSP left the slot untouched. `fr169=0` keeps
-  0168's behaviour (no poison); `fr169=1` stops the listener without
-  answering or re-arming when the reply carried no call (or is the empty
-  handle-0/sc-0 call); `fr169=2` answers the empty call 0 and re-arms;
-  `fr169=3` answers it as before and delays the re-arm by 200 ms. Untouched
-  replies re-arm without an answer in modes 2/3. Run it as `slpi23` with
-  `fr169=1` first. Do not add SSR re-attach until the trigger is known.
+- **The zero-arg call was a stale next2 slot (slpi23, 2026-12-10).** Kernel
+  0169 (`a8e2b9a4…`), same ADT and args, `fr169=1`, cold boot. The root
+  `next2` (ctx `0x90`, `nin.ctx = 0`) returned retval 0 after 289 ms with the
+  whole 16-byte output still `a5 a5…` — the DSP wrote nothing. So the
+  `handle 0, method 0, sc 0, ctx 0xb06cf3f0` seen in slpi22/slpi21 was the
+  stale slot-2 content from the root `remotectl_open` reply
+  (`{0xb06cf3f0, 0}`), not a call. With `fr169=1` the root listener stopped
+  instead of answering/re-arming, and the DSP did **not** assert
+  `ftq_enqueue_on_group_thread_locked`: stopping the empty answer avoids the
+  item 611 abort. The DSP stayed up; the sensor PD (2) kept polling.
+- **Next missing files: the ALS driver's panel brightness (slpi23).** After
+  the root listener stopped, pd 2 opened
+  `/sys/class/backlight/panel0-backlight/max_brightness` (method 19, mode
+  `r`) four times and got `FR_EFOPEN` (`0x57`); the fourth `next2` invoke
+  (ctx `0x652`, 89.523 s) was then never answered — the sensor PD stopped
+  consuming calls, but the DSP did not abort. The TCS3701 also reads
+  `/sys/class/backlight/panel0-backlight/brightness` to pick its high/low
+  brightness sampling algorithm ("backlight is not on, return" is a nearby
+  string in b13). TWRP reports `max_brightness` as `2047\n`; `brightness`
+  is served as `200\n`, the DCS level for backboardd's boot
+  `backlight-level` 6369 (`2 + 6369 * 2045 / 65536`). `0170` adds both files
+  to the apps_std server under `/sys/class/backlight/` and leaves directory
+  listings alone (`kind 3`).
+  `xnu/patches/0170-cepheus-slpi-als-backlight.patch` (SHA-256
+  `7269921fe7aaf88b8043386c2fa3d0af39a1208866ca92c56f4f6013f1e8969e`, on
+  top of 0168+0169). Run it as `slpi24` with `fr169=1`. Do not add SSR
+  re-attach yet.
 - **Also worth checking without a build.** Map sensor PDC output 25 to its
   source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
   17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.
