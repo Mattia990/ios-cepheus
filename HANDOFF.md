@@ -82,15 +82,21 @@ the cause candidate and the next experiment.
   every map/full/clear pass). No kernel flash is needed.
 
 **3. Auto-brightness and rotation (shared sensor prerequisite).**
-- **Newest state (2026-12-10, 0171 in the tree).** 0170 holds with
-  `fr169=1`: the DSP stays up 330 s, the sensor PD reads `max_brightness`,
-  and the SSC answers the SUID query with the `ambient_light` data type but
-  no UIDs until its registry finishes (~3 s after step 11 starts). 0171
-  polls the `registry` and `ambient_light` SUIDs, parses the attributes,
-  enables ALS, and logs the lux reports; it is committed and needs the `xnu`
-  workflow build and a sensors boot (`slpi=1 fr169=1 cepheuscharger=9
-  sweetusb=2 sweetmtl=2 battmgr=0`, display-safe touch args). `fr169=2` is
-  not the policy: slpi26's re-arm fatal'd the DSP 17 ms later.
+- **Newest state (2026-12-10, 0172 in the tree).** 0170 holds with `fr169=1`.
+  0171 was built and run: slpi27 (cold boot) polled the registry and got the
+  `ambient_light` UID, attributes (`tcs3701`, stream 1, rate 0.000 Hz,
+  available 1) and a QMI result 0 for the 514 enable, but no 768/1025 before
+  the manual reboot; slpi28 had the UID/attributes/enable at ~24.37 s and the
+  sensor PD read `panel0-backlight/brightness` 17 ms later, yet zero ALS
+  measurements arrived while the user covered the top edge. 0172 (in the
+  tree, not built) starts the `proximity` stream first (its config is
+  `is_dri=1`, the ALS's `is_dri=0`), decodes DRI attribute 13, logs every SSC
+  report under `cepheussensorsdebug=1`, and can re-arm the ALS (`10` + `514`)
+  every `cepheusalsrearm` ms. Next: the `xnu` workflow, then slpi29 with
+  `slpi=1 fr169=1 cepheuscharger=9 sweetusb=2 sweetmtl=2 battmgr=0
+  cepheusalsprox=1 cepheusalsrearm=2000 cepheussensorsdebug=1` and the
+  display-safe touch args. `fr169=2` is not the policy: slpi26's re-arm
+  fatal'd the DSP 17 ms later.
 - **Observation.** The kernel publishes the fake `AppleARMBacklight` and drives the panel
   DCS `0x51`; the panel brightness path exists. There is **no** ambient-light or
   accelerometer driver in the tree. The live DTB exposes no AP-side ALS/accelerometer
@@ -668,9 +674,35 @@ the cause candidate and the next experiment.
   message shapes were checked against libssc's protobuf schema and the
   parser passes a host test with synthetic messages. Keep `fr169=1`. The
   slpi25 timeline is why: step 11 began at 44.343 s, the registry reads ran
-  until 47.401 s, so the old one-shot query was ~3 s early. Not built
-  locally (no Xcode on this Mac); the next step is the `xnu` workflow and a
-  sensors boot.
+  until 47.401 s, so the old one-shot query was ~3 s early. Built by the
+  `xnu` workflow (kernel SHA-256
+  `13f3b904035256e7c8c386974401c46a2d156cae35bbc29890cb4c8ea1d05993`).
+- **slpi27/slpi28 (0171 boots, 2026-12-10).** slpi27 (cold boot) saw the
+  registry answer on the fifth poll (`123.121`), the `ambient_light` UID at
+  `123.124`, attributes `name "tcs3701", stream 1, rate 0.000 Hz,
+  available 1` at `123.126` and a 514 enable QMI result 0 at `123.128`; the
+  sensor PD then read `panel0-backlight/brightness` (`200\n`), no 768, step
+  11 done at `126.127`, DSP stayed linked, user rebooted by hand (not a
+  crash). slpi28 (same kernel) had the UID/attributes/enable at
+  `24.368`-`24.374`, the PD read `brightness` 17 ms later (`24.390`),
+  `no enable answer after 3 s` at `27.374`, no crash; the user
+  covered/uncovered the top edge several times and **no 1025 report or other
+  QMI indication arrived** before the manual reboot at ~128 s. libssc
+  confirms the 514-on-change body is empty and the enable completes on a
+  768 config response *or* a 1025 measurement; the light handler accepts
+  only 1025 with intensity ≥ 0, so the empty body and the parser are not
+  the defect.
+- **0172 tests the DRI hypothesis (in the tree, not built).**
+  `xnu/patches/0172-cepheus-slpi-ssc-prox-dri.patch` (SHA-256
+  `0b3676a9…`) discovers the `proximity` UID, enables its 514 stream first
+  (`tcs3701.prox.config` has `is_dri=1, hw_id=1`; `tcs3701.als.config` has
+  `is_dri=0`), logs attribute 13 (DRI) with the other attributes, enables
+  the ALS afterwards, and with `cepheusalsrearm=<ms>` re-arms the ALS (`10`
+  disable + `514` enable) that many ms later for 15 rounds.
+  `cepheussensorsdebug=1` logs every SSC report's QMI ordinal and protobuf
+  length. The proximity/ALS parsers pass the host test (including the
+  prox-768-before-ALS regression) and the file passes the kernel
+  `-fsyntax-only` check. Next boot is slpi29.
 - **Also worth checking without a build.** Map sensor PDC output 25 to its
   source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
   17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.

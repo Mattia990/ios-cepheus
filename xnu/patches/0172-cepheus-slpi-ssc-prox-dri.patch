@@ -1,0 +1,224 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index 8ae6378..5e05203 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -5136,11 +5136,13 @@ step_qrtr(void)
+ #define SSC_REPORT_LARGE        0x22u
+ 
+ #define SSC_MSG_ATTR_REQUEST        1u
++#define SSC_MSG_DISABLE_REPORT      10u
+ #define SSC_MSG_ATTR_RESPONSE       128u
+ #define SSC_MSG_SUID_REQUEST        512u
+ #define SSC_MSG_ENABLE_CONTINUOUS   513u
+ #define SSC_MSG_ENABLE_ON_CHANGE    514u
+ #define SSC_MSG_ENABLE_RESPONSE     768u
++#define SSC_MSG_PROXIMITY           769u
+ #define SSC_MSG_MEASUREMENT         1025u
+ 
+ #define SSC_UID_PLACEHOLDER     0xababababababababull
+@@ -5155,6 +5157,11 @@ static uint32_t ssc_sample_rate_milli;
+ static char ssc_sensor_name[32];
+ static char ssc_wait_type[24];
+ static uint32_t ssc_measurements;
++static uint32_t ssc_dri = 1;
++static uint32_t ssc_prox_answered;
++static uint64_t ssc_prox_low, ssc_prox_high;
++static uint32_t ssc_prox_reports;
++static uint32_t ssc_debug;
+ 
+ static void
+ pb_varint(uint8_t *buf, uint32_t *at, uint64_t value)
+@@ -5487,6 +5494,8 @@ ssc_attribute_value(int32_t id, const uint8_t *data, uint32_t length)
+ 			b.p += 8;
+ 			if (id == 16) {
+ 				ssc_stream_type = (uint32_t)value;
++			} else if (id == 13) {
++				ssc_dri = (uint32_t)value;
+ 			}
+ 		} else if (field == 4 && wire == 0) {
+ 			uint64_t value;
+@@ -5496,6 +5505,8 @@ ssc_attribute_value(int32_t id, const uint8_t *data, uint32_t length)
+ 			}
+ 			if (id == 16) {
+ 				ssc_stream_type = (uint32_t)value;
++			} else if (id == 13) {
++				ssc_dri = (uint32_t)value;
+ 			}
+ 		} else if (field == 5 && wire == 0) {
+ 			uint64_t value;
+@@ -5633,6 +5644,41 @@ ssc_measurement_parse(const uint8_t *data, uint32_t length)
+ 	}
+ }
+ 
++/* SscProximityResponse: near, distance and accuracy, all int32. */
++static void
++ssc_proximity_parse(const uint8_t *data, uint32_t length)
++{
++	struct ssc_pb b = { data, data + length };
++	int32_t near = -1, distance = -1, accuracy = -1;
++
++	while (b.p < b.end) {
++		uint32_t field, wire;
++
++		if (!ssc_pb_tag(&b, &field, &wire)) {
++			break;
++		}
++		if (wire == 0) {
++			uint64_t value;
++
++			if (!ssc_pb_varint(&b, &value)) {
++				break;
++			}
++			if (field == 1) {
++				near = (int32_t)value;
++			} else if (field == 2) {
++				distance = (int32_t)value;
++			} else if (field == 3) {
++				accuracy = (int32_t)value;
++			}
++		} else if (!ssc_pb_skip(&b, wire)) {
++			break;
++		}
++	}
++	ssc_prox_reports++;
++	printf("adsp: ssc: proximity %s (distance %d, accuracy %d), %u reports\n", near > 0 ? "near" : "far",
++	    distance, accuracy, ssc_prox_reports);
++}
++
+ static void
+ ssc_handle_body(uint64_t uid_low, uint64_t uid_high, const uint8_t *data, uint32_t length)
+ {
+@@ -5658,6 +5704,17 @@ ssc_handle_body(uint64_t uid_low, uint64_t uid_high, const uint8_t *data, uint32
+ 			break;
+ 		}
+ 	}
++	/*
++	 * The proximity stream is enabled first, while the ALS UID has not been discovered yet, so
++	 * its 768 response must be matched before the generic enable branch: until the ALS SUID
++	 * request runs, the discovery scratch UID still holds the proximity sensor's UID.
++	 */
++	if (msg_id == SSC_MSG_ENABLE_RESPONSE && ssc_prox_low != 0 && uid_low == ssc_prox_low &&
++	    uid_high == ssc_prox_high) {
++		printf("adsp: ssc: the proximity sensor is enabled\n");
++		os_atomic_store(&ssc_prox_answered, 1, release);
++		return;
++	}
+ 	if (msg_id == SSC_MSG_ENABLE_RESPONSE && uid_low == ssc_suid_low && uid_high == ssc_suid_high) {
+ 		printf("adsp: ssc: the ambient light sensor is enabled\n");
+ 		os_atomic_store(&ssc_enable_answered, 1, release);
+@@ -5689,9 +5746,9 @@ ssc_handle_body(uint64_t uid_low, uint64_t uid_high, const uint8_t *data, uint32
+ 	}
+ 	if (msg_id == SSC_MSG_ATTR_RESPONSE && uid_low == ssc_suid_low && uid_high == ssc_suid_high) {
+ 		ssc_attr_parse(msg, msg_length);
+-		printf("adsp: ssc: attributes: name \"%s\", stream %u, rate %u.%03u Hz, available %u\n",
++		printf("adsp: ssc: attributes: name \"%s\", stream %u, rate %u.%03u Hz, available %u, DRI %u\n",
+ 		    ssc_sensor_name, ssc_stream_type, ssc_sample_rate_milli / 1000, ssc_sample_rate_milli % 1000,
+-		    ssc_available);
++		    ssc_available, ssc_dri);
+ 		os_atomic_store(&ssc_attrs_ready, 1, release);
+ 		return;
+ 	}
+@@ -5699,6 +5756,10 @@ ssc_handle_body(uint64_t uid_low, uint64_t uid_high, const uint8_t *data, uint32
+ 		ssc_measurement_parse(msg, msg_length);
+ 		return;
+ 	}
++	if (msg_id == SSC_MSG_PROXIMITY && ssc_prox_low != 0 && uid_low == ssc_prox_low && uid_high == ssc_prox_high) {
++		ssc_proximity_parse(msg, msg_length);
++		return;
++	}
+ 	printf("adsp: ssc: message %u for %#llx %#llx (%u bytes), not one this knows\n", msg_id,
+ 	    (unsigned long long)uid_low, (unsigned long long)uid_high, msg_length);
+ 	ssc_log_protobuf(msg, msg_length);
+@@ -5832,6 +5893,10 @@ ssc_input(uint32_t from_node, uint32_t from_port, const uint8_t *data, uint32_t
+ 			at += 3 + size;
+ 		}
+ 		ssc_reports++;
++		if (ssc_debug != 0) {
++			printf("adsp: ssc: report %u: QMI %#x, %u bytes of protobuf\n", ssc_reports, message,
++			    protobuf_length);
++		}
+ 		if (protobuf != NULL) {
+ 			ssc_handle_report(protobuf, protobuf_length);
+ 		}
+@@ -5867,6 +5932,7 @@ step_ssc(void)
+ {
+ 	uint8_t body[80];
+ 	uint32_t node = 0, port = 0, length, tries, rate_milli;
++	uint32_t prox_on = 0, rearm_ms = 0;
+ 	uint64_t began;
+ 
+ 	if (!glink.channel[CHANNEL_QRTR].open) {
+@@ -5892,6 +5958,10 @@ step_ssc(void)
+ 	}
+ 	printf("adsp: %u: the SSC is at node %u port %u\n", step, node, port);
+ 
++	PE_parse_boot_argn("cepheusalsprox", &prox_on, sizeof(prox_on));
++	PE_parse_boot_argn("cepheusalsrearm", &rearm_ms, sizeof(rearm_ms));
++	PE_parse_boot_argn("cepheussensorsdebug", &ssc_debug, sizeof(ssc_debug));
++
+ 	/*
+ 	 * libssc's service-ready probe first: the sensor core answers a SUID request for "registry"
+ 	 * with an empty UID list until its database is loaded.  Poll it, but do not depend on this
+@@ -5915,6 +5985,40 @@ step_ssc(void)
+ 		printf("adsp: %u: no registry sensor after 15 s; asking for the ambient light sensor anyway\n", step);
+ 	}
+ 
++	if (prox_on) {
++		/*
++		 * The TCS3701's ALS stream is not the DRI (tcs3701.als.config has is_dri 0); the
++		 * proximity stream owns the interrupt (is_dri 1).  Android's HAL starts the physical
++		 * sensor's streams together, so start proximity first and then the ALS.
++		 */
++		strlcpy(ssc_wait_type, "proximity", sizeof(ssc_wait_type));
++		for (tries = 0; tries < 10; tries++) {
++			os_atomic_store(&ssc_suid_ready, 0, relaxed);
++			length = ssc_suid_request(body, "proximity");
++			if (!ssc_send(0x800 + tries, SSC_UID_PLACEHOLDER, SSC_UID_PLACEHOLDER, SSC_MSG_SUID_REQUEST, body, length)) {
++				printf("adsp: %u: the proximity SUID request did not go\n", step);
++				break;
++			}
++			if (ssc_wait_flag(&ssc_suid_ready, 1000)) {
++				ssc_prox_low = ssc_suid_low;
++				ssc_prox_high = ssc_suid_high;
++				break;
++			}
++		}
++		if (ssc_prox_low != 0) {
++			printf("adsp: %u: enabling the proximity sensor (the ALS's DRI) on change\n", step);
++			if (ssc_send(0x480, ssc_prox_low, ssc_prox_high, SSC_MSG_ENABLE_ON_CHANGE, NULL, 0)) {
++				if (ssc_wait_flag(&ssc_prox_answered, 3000)) {
++					printf("adsp: %u: the proximity sensor is enabled\n", step);
++				} else {
++					printf("adsp: %u: no proximity enable answer after 3 s; enabling the ALS anyway\n", step);
++				}
++			}
++		} else {
++			printf("adsp: %u: no proximity sensor after 10 s; enabling the ALS alone\n", step);
++		}
++	}
++
+ 	strlcpy(ssc_wait_type, "ambient_light", sizeof(ssc_wait_type));
+ 	for (tries = 0; tries < 30; tries++) {
+ 		os_atomic_store(&ssc_suid_ready, 0, relaxed);
+@@ -5972,6 +6076,21 @@ step_ssc(void)
+ 	} else {
+ 		printf("adsp: %u: no enable answer after 3 s; measurements may still arrive\n", step);
+ 	}
++	if (rearm_ms != 0) {
++		/*
++		 * Some non-DRI light sensors send one sample per enable (the TCS3530 workaround in
++		 * libssc).  Re-arm on the boot arg's interval to tell that apart from a stream that
++		 * reports on its own; the first interval also gives the DRI case a window to report.
++		 */
++		for (uint32_t i = 0; i < 15; i++) {
++			sleep_ms(rearm_ms);
++			ssc_send(0x500 + i * 2, ssc_suid_low, ssc_suid_high, SSC_MSG_DISABLE_REPORT, NULL, 0);
++			ssc_send(0x501 + i * 2, ssc_suid_low, ssc_suid_high, SSC_MSG_ENABLE_ON_CHANGE, NULL, 0);
++			printf("adsp: %u: re-armed the ambient light sensor (%u)\n", step, i + 1);
++		}
++	}
++	printf("adsp: %u: the ambient light sensor sent %u reports, the proximity sensor %u\n", step,
++	    ssc_measurements, ssc_prox_reports);
+ 	return true;
+ }
+ 

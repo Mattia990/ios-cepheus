@@ -771,6 +771,40 @@ Of the ~81 original ios-sweet kernel patches:
   messages (`registry`/`ambient_light` SUID, attributes, measurement,
   enable). Patch SHA-256
   `e516e1e1866a9d27b7355f5751af3053fb4b0fa56766153556226d514a977132`.
+- 2026-12-10 slpi27 (0171, cold boot): the registry poll answered on the
+  fifth try at 123.121, the `ambient_light` UID at 123.124, attributes
+  `tcs3701`, stream 1, rate 0.000 Hz, available 1 at 123.126, 514 enable
+  QMI result 0 at 123.128. The sensor PD then read
+  `/sys/class/backlight/panel0-backlight/brightness` (4 bytes `200\n`); no
+  768 indication, step 11 done at 126.127, DSP stayed linked. The user
+  rebooted by hand (not a crash).
+- 2026-12-10 slpi28 (same 0171 kernel, planned 600 s, manual reboot at
+  ~128 s): registry UID 24.368, attributes and 514 enable 24.372-24.374,
+  `no enable answer after 3 s` 27.374, step 11 done, no crash. The sensor
+  PD read `brightness` 17 ms after the enable (24.390, 4 bytes). The user
+  covered/uncovered the top sensor several times; zero ALS measurements
+  and no other `QMI type` indication arrived. libssc (Codeberg) confirms
+  the on-change open sends 514 with a NULL body and completes on a 768
+  config response *or* a 1025 measurement; the light handler accepts only
+  1025 with intensity >= 0. `sensorbox-ssc` confirms 512/768/1/128/513/
+  514/10/1025 and attributes DRI 13, stream type 16, physical sensor 21.
+  Firmware strings (slpi.b14) show the TCS3701 driver's
+  `polling_timer_is_active`, `reporting_timer_is_active`,
+  `backlight_is_on`, `enter first_als!`, `report latest_lux!`,
+  `reset latest_lux!`, `reporting timer start send config event to
+  resamper!`, `register interrupt`, per-client `ALS`/`ALS_STRM`/`PROX`
+  counters and backlight/HBM/DC transition levels.
+- 0172 (on top of 0171): step 11 discovers and enables the `proximity`
+  stream first (`tcs3701.prox.config` has `is_dri=1, hw_id=1`;
+  `tcs3701.als.config` has `is_dri=0`), decodes DRI attribute 13, reports
+  proximity 769 (`near`/`distance`/`accuracy`), and logs each SSC report
+  under `cepheussensorsdebug=1`. `cepheusalsrearm=<ms>` re-arms the ALS
+  every interval (15 rounds) with 10 (disable report) then 514 (enable on
+  change), the TCS3530 non-DRI workaround. The enable-response matcher
+  checks the proximity UID before the discovery scratch UID, so the prox
+  768 is not credited to the ALS. Host test (including that regression)
+  and kernel `-fsyntax-only` pass. Patch SHA-256
+  `0b3676a9dd5429acda11220c25e1f261012d4740f433a0d7704487454128b77e`.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the
