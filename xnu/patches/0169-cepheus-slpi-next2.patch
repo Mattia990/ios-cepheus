@@ -1,0 +1,172 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index 728c564..f864852 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -3512,6 +3512,7 @@ struct fr_session {
+ 	uint32_t prev, bufs;                /* (the previous call's reply, and the DSP's next call) */
+ 	uint64_t pending;
+ 	uint32_t last_handle, last_sc;      /* (debug: the invoke the pending context belongs to) */
++	uint32_t last_reply_len;            /* (debug: the bytes the DSP's reply to that invoke carried) */
+ 	uint32_t rv_handle, rv_sc, rv_in, rv_out;   /* (debug: the last reverse call answered) */
+ 	int rv_result;
+ 	volatile bool answered;
+@@ -3522,6 +3523,7 @@ static struct {
+ 	bool started, wanted, runs;
+ 	unsigned running;
+ 	bool found, passed, on;
++	int fr169;                          /* (0169: what a next2 reply that carries no call does) */
+ 	uint32_t match, context, pages, page;
+ 	uint32_t old_smr, old_s2cr, old_sctlr;
+ 	vm_offset_t mem, tables;
+@@ -3600,6 +3602,20 @@ fr_hex(const uint8_t *data, uint32_t length)
+ 	}
+ }
+ 
++/* (0169) whether the DSP left a next2 output slot as it was filled before the invoke. */
++static bool
++fr_is_poison(const void *buffer, uint8_t value, uint32_t length)
++{
++	const uint8_t *bytes = buffer;
++
++	for (uint32_t i = 0; i < length; i++) {
++		if (bytes[i] != value) {
++			return false;
++		}
++	}
++	return true;
++}
++
+ /* Finds the stream's match register (or a bypass one), and a context of the SMMU's that nobody uses. */
+ static bool
+ fr_smmu_find(void)
+@@ -3851,6 +3867,7 @@ fr_invoke(struct fr_session *s, uint32_t handle, uint32_t sc, struct fr_arg *arg
+ 	s->answered = false;
+ 	s->last_handle = handle;
+ 	s->last_sc = sc;
++	s->last_reply_len = 0;
+ 	lck_mtx_unlock(&fastrpc_lock);
+ 	fr_metadata(s, args, n);
+ 	for (uint32_t i = 0; i < n; i++) {
+@@ -3946,7 +3963,7 @@ fastrpc_input(const uint8_t *data, uint32_t length)
+ 
+ 		waiting[i] = s->pending;
+ 		if (s->pending != 0 && (rsp.ctx & ~3ull) == (s->pending & ~3ull)) {
+-			if (rsp.retval != 0) {
++			if (rsp.retval != 0 || length > sizeof(rsp)) {
+ 				printf("adsp: fastrpc: [pd %u] reply to handle %#x sc %#x (ctx %#llx): retval %#x, %u bytes\n",
+ 				    s->pd, s->last_handle, s->last_sc, (unsigned long long)rsp.ctx, (uint32_t)rsp.retval,
+ 				    length);
+@@ -3954,6 +3971,7 @@ fastrpc_input(const uint8_t *data, uint32_t length)
+ 					fr_hex(data + sizeof(rsp), (uint32_t)(length - sizeof(rsp)));
+ 				}
+ 			}
++			s->last_reply_len = length;
+ 			s->answer = rsp.retval;
+ 			s->answered = true;
+ 			wakeup((void *)&s->answered);
+@@ -4680,6 +4698,7 @@ fr_next2_loop(struct fr_session *s)
+ 		struct fr_next_out nout;
+ 		struct fr_arg args[4];
+ 		uint32_t inlen;
++		bool empty;
+ 
+ 		if (!fastrpc.wanted) {
+ 			break;
+@@ -4688,6 +4707,19 @@ fr_next2_loop(struct fr_session *s)
+ 		nin.result = prev_result;
+ 		nin.prevlen = prev_len;
+ 		nin.bufslen = FR_BUFS_BYTES;
++		/*
++		 * (0169) The DSP writes the call it has into the next2 output slot.  Fill the slot
++		 * first, and clean it to memory: if the reply leaves it untouched, the reply carried
++		 * no call, and what the slot held before (the last remotectl output) is not a call to
++		 * answer.  fr169=0 keeps 0168's behaviour, with no poison.
++		 */
++		bzero(&nout, sizeof(nout));
++		if (fastrpc.fr169 != 0) {
++			memset((uint8_t *)fastrpc.mem + fr_slot(s, 2), 0xa5, sizeof(nout));
++			fr_sync((vm_offset_t)fastrpc.mem + fr_slot(s, 2), sizeof(nout), true);
++			printf("adsp: fastrpc: [pd %u] next2 out: ctx %#x result %#x prev %u, in %u bytes (fr169=%d)\n",
++			    s->pd, prev_ctx, (uint32_t)prev_result, prev_len, FR_BUFS_BYTES, fastrpc.fr169);
++		}
+ 		args[0] = (struct fr_arg){ &nin, NULL, sizeof(nin), fr_slot(s, 0) };
+ 		args[1] = (struct fr_arg){ prev, NULL, prev_len, s->prev };
+ 		args[2] = (struct fr_arg){ NULL, &nout, sizeof(nout), fr_slot(s, 2) };
+@@ -4695,6 +4727,11 @@ fr_next2_loop(struct fr_session *s)
+ 		if (fr_invoke(s, 3, 0x04020200, args, 4, 3600000, &answer) != 0) {
+ 			break;
+ 		}
++		if (fastrpc.fr169 != 0) {
++			printf("adsp: fastrpc: [pd %u] next2 reply %u bytes, retval %d, raw out: ", s->pd,
++			    s->last_reply_len, answer);
++			fr_hex((const uint8_t *)&nout, sizeof(nout));
++		}
+ 		if (answer == FR_EINTERRUPTED) {
+ 			continue;               /* (the same answer is offered again, as AOSP's listener does) */
+ 		}
+@@ -4724,7 +4761,26 @@ fr_next2_loop(struct fr_session *s)
+ 			continue;
+ 		}
+ 		fails = 0;
++		if (fastrpc.fr169 != 0 && fr_is_poison(&nout, 0xa5, sizeof(nout))) {
++			printf("adsp: fastrpc: [pd %u] the next2 reply carried no call (the out slot is untouched)\n", s->pd);
++			if (fastrpc.fr169 == 1) {
++				printf("adsp: fastrpc: [pd %u] fr169=1: stopping the listener without answering or re-arming\n",
++				    s->pd);
++				break;
++			}
++			sleep_ms(1);
++			continue;               /* (the previous call stays unanswered; there is none to answer) */
++		}
+ 		inlen = nout.req < 0 ? 0 : (uint32_t)nout.req;
++		empty = nout.handle == 0 && nout.sc == 0 && nout.req == 0;
++		if (empty) {
++			printf("adsp: fastrpc: [pd %u] the DSP's call is empty (handle 0, method 0, sc 0)\n", s->pd);
++			if (fastrpc.fr169 == 1) {
++				printf("adsp: fastrpc: [pd %u] fr169=1: stopping the listener without answering or re-arming\n",
++				    s->pd);
++				break;
++			}
++		}
+ 		if (inlen > FR_BUFS_BYTES) {
+ 			printf("adsp: fastrpc: [pd %u] the DSP's call needs %u bytes, more than the %u of the buffer\n", s->pd,
+ 			    inlen, FR_BUFS_BYTES);
+@@ -4739,8 +4795,14 @@ fr_next2_loop(struct fr_session *s)
+ 		fr_log_call(s->pd, nout.ctx, nout.handle, nout.sc, (const uint8_t *)(fastrpc.mem + s->bufs), inlen);
+ 		prev_ctx = nout.ctx;
+ 		lck_mtx_lock(&fr_io_lock);
+-		prev_result = fr_answer(s->pd, nout.handle, nout.sc, (const uint8_t *)(fastrpc.mem + s->bufs), inlen,
+-		    prev, FR_PREV_BYTES, &prev_len);
++		if (empty && fastrpc.fr169 == 2) {
++			/* (fr169=2: the empty call is answered 0 instead of FR_EBADPARM) */
++			prev_result = 0;
++			prev_len = 0;
++		} else {
++			prev_result = fr_answer(s->pd, nout.handle, nout.sc, (const uint8_t *)(fastrpc.mem + s->bufs), inlen,
++			    prev, FR_PREV_BYTES, &prev_len);
++		}
+ 		lck_mtx_unlock(&fr_io_lock);
+ 		if (prev_result != 0) {
+ 			prev_len = 0;   /* (as AOSP's listener: an answer that failed carries no output buffers) */
+@@ -4752,6 +4814,10 @@ fr_next2_loop(struct fr_session *s)
+ 		s->rv_result = prev_result;
+ 		printf("adsp: fastrpc: [pd %u] answered ctx %#x with %#x (%u bytes out)\n", s->pd, nout.ctx,
+ 		    (uint32_t)prev_result, prev_len);
++		if (empty && fastrpc.fr169 == 3) {
++			printf("adsp: fastrpc: [pd %u] fr169=3: delaying the re-arm by 200 ms\n", s->pd);
++			sleep_ms(200);
++		}
+ 	}
+ }
+ 
+@@ -4857,6 +4923,10 @@ fastrpc_start(void)
+ 	fastrpc.session[1].slots = FR_SLOT1_0;
+ 	fastrpc.session[1].prev = FR_PREV1;
+ 	fastrpc.session[1].bufs = FR_BUFS1;
++	fastrpc.fr169 = 0;
++	if (PE_parse_boot_argn("fr169", &fastrpc.fr169, sizeof(fastrpc.fr169))) {
++		printf("adsp: fastrpc: 0169: next2 experiment %d\n", fastrpc.fr169);
++	}
+ 	fastrpc.seq = 0;
+ 	fastrpc.running = 0;
+ 	fastrpc.started = fastrpc.wanted = fastrpc.runs = true;

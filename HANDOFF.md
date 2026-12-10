@@ -91,16 +91,24 @@ the cause candidate and the next experiment.
   for auto-rotate. The UI can still change brightness through CoreBrightness/manual
   slider; observe whether the level moves with the sensor covered before assuming
   auto-brightness works. Auto-rotate is simply absent.
-- **Current state (2026-12-09, slpi21).** Patch 0167 takes the sensor PD through its
+- **Current state (2026-12-10, slpi22).** Patch 0167 takes the sensor PD through its
   registry reads: both FastRPC listener sessions attach, the file server answers the
-  ADUX1050 and AK0991x config reads, and the DSP then dies in `irq150` — the kernel
-  handler for `sensors_pdc_irq_out[51]` — 17 ms after the last read, while the root
-  `next2` had nothing to deliver. A true power-off cold boot (slpi21) reproduced it at
-  the same offset after kernel start (+4.397 s vs +4.388/+4.288 s), so it is not stale
-  sensor state. The zero-arg `handle 0, sc 0` reverse call on the root listener handle
-  is a teardown artifact, not the cause. Next is a diagnostic build (full item 424,
-  other SMEM log items, last reverse call/raw `next2`) and a no-build PDC-51-to-GPIO
-  mapping; details and the slpi18/slpi19/slpi20 records are under this section.
+  ADUX1050 and AK0991x config reads, and the DSP then dies in `irq150` — the handler
+  for `sensors_pdc_irq_out[25]` (the b05 descriptor table at `0xdb74` maps `[N]` to
+  vector `125+N`; the earlier `[51]` came from indexing the b04 name blob, which is
+  grouped by block, not in vector order). A true power-off cold boot (slpi21)
+  reproduced it at the same offset after kernel start (+4.397 s vs +4.388/+4.288 s),
+  so it is not stale sensor state. The 4 KB SMEM item 611 (0168/slpi22) shows it is
+  the DSP's own abort: a QuRT `EX:kernel:0x0:irq150` exception reached through
+  `ERR_FATAL` and the assert `fastrpc_thread_queue.c:98 !th->lmsg.pending` in
+  `ftq_enqueue_on_group_thread_locked`, i.e. a FastRPC listener message enqueued
+  while one was still pending; the interrupt thread is the termination path, not the
+  initiating fault. In slpi22 the give-up was 17 ms after the root `next2` returned
+  the zero-arg `handle 0, method 0, sc 0` call (ctx `0xb06cf3f0`, the root listener
+  handle); 0169 logs the raw `next2` reply and, under a `fr169=` switch, stops the
+  listener or answers 0 instead of `FR_EBADPARM` to tell a real teardown open from a
+  no-call completion. Details, the slpi18-slpi22 records and the PDC-25 source
+  question are under this section.
 - **SLPI bring-up (2026-12-03).** Patch 0163 parameterizes the working ADSP
   transport (`hakios.adsp.c`) per board and adds a `slpi` entry selected by `slpi=1`:
   PAS 12, SMEM host 3, SMP2P items 430/481, crash reason 424, `/fw/slpi.mdt` +
@@ -485,20 +493,20 @@ the cause candidate and the next experiment.
   with `EX:kernel:0x0:irq150:0xb9:PC=0xb0041c28`: process `kernel`, pid 0,
   thread `irq150`, thread id `0xb9`, PC `0xb0041c28` = b07 offset `0x15c28`
   (`jumpr r31`), the return slot of the `trap0(#0x27)` QuRT syscall gate at
-  `0x15c24`; b07 maps at `0xb002c000`. The fault is therefore inside a QuRT
-  syscall made by the kernel's interrupt thread for vector 150, not in the
-  sensor PD or the FastRPC listener.
-- **Vector 150 is `sensors_pdc_irq_out[51]` (confirmed).** The 175 names at
-  b13 `0x31b8` / b04 `0x1300a8` are a true vector table in vector order:
-  0 `slpc_l2vic_wake_irq`, 1 `qdsp6_isdb_irq`, 2-4 QTimer, 5
-  `qdsp6_etintreq`, 6 CTI, 7 `q6ss_ssc_wdog_irq`, 8 CPR, 9-21
-  `qupv3_sensor_gsi_irq_*`, 22 `iso_ahb_reqpend_irq`, 23-28
-  `qupv3_sensor_se_irq_*`, 29-44 Qtimer/RSC/SDC blocks, 45-52
-  `sensors_pdc_irq_out[75..82]`, 53-57 DSP error/prof/CCD/vsense, 58-89
-  `sdc_gpo[0..31]`, 90-94 SDC alarms/watchdogs, 95-102
-  `ccd_q6_irq[0..7]`, 103-173 PDC[0..74] minus 5/6/7/39, 174
-  `noc_obsMainFault`. The crashing thread is the handler for sensor PDC
-  line 51.
+  `0x15c24`; b07 maps at `0xb002c000`. The PC is the return slot of the
+  QuRT `trap0`; item 611 (0168/slpi22) shows the trap is the DSP's own
+  abort after the FastRPC FTQ assert, so the interrupt thread is the
+  termination path, not an AP-side fault (next but one bullet).
+- **Vector 150 is `sensors_pdc_irq_out[25]` (corrected 2026-12-10).** The
+  `{name, tag}` table at b05 `0xdb74` maps `sensors_pdc_irq_out[N]` to tag
+  (vector) `125+N`, skipping the absent vector 129-131 and 163 and with no
+  `[39]`: `[0]` is 125, `[25]` is 150, `[51]` is 176. The 175 names at
+  b13 `0x31b8` / b04 `0x1300a8` are grouped by block, not in vector order
+  — `[75..82]` come first (names 45-52), then `[0..38]`, then `[40..74]` —
+  so indexing the blob at 150 gives `[51]`, the earlier misreading. The
+  crashing thread is the handler for sensor PDC output 25. Its source
+  (GPIO/PDC line) is still unresolved; it may be the AP-SLPI GLINK
+  doorbell rather than a sensor GPIO.
 - **slpi19 reproduced it exactly (2026-12-09, `cepheus-amp.adt`).** The
   first launch had used the wrong ADT (`cepheus-hi.adt`); the rerun used
   `-A work/boot/cepheus-amp.adt` and a cmdline identical to slpi18. The
@@ -539,36 +547,74 @@ the cause candidate and the next experiment.
   265.129 with the same `EX:kernel:0x0:irq150:0xb9:PC=0xb0041c28`. The DSP
   came back at 270.580 with 9 services; no second give-up through the end
   of the log at 322.493. **Conclusion: the fault is deterministic in the
-  bring-up, not sensor state left across warm resets. PDC line 51's handler
-  or its wiring/config is the target.**
-- **The zero-arg call is probably post-mortem, not the cause.** It is the
-  only reply the root session ever got, and it arrived 218 ms after its
-  `next2` went out, at the same instant as the last sensor `fread` and 17 ms
-  before the SSR report. The vendor `listener_android.c` does call
-  `mod_table_invoke(handle, sc, args)` unconditionally and would also fail
-  `apps_remotectl_open` on 0 in/0 out, but a listener being torn down by the
-  dying kernel fits the timing better than a real queued call whose 41-byte
-  argument block vanished. Our `FR_EBADPARM` value `0x0e` is the correct
-  AP-side `AEE_EBADPARM` (`AEE_EOFFSET` is 0 off Hexagon), so the answer
-  value is not a suspect either.
-- **Next (build, ready).** 0168 is the diagnostic variant, logging only:
-  `xnu/patches/0168-cepheus-slpi-diag.patch` (SHA-256
-  `59b36cb561c30996e82f756361590f6fa6802ab1288ec8f7f8282ac1d0b8e329`,
-  on top of 0167). It (a) hex-dumps the full 256-byte item 424 and the
-  DSP-created SMEM items 608/611/613 (611 is the 4 KB one) at step 7 and at
-  the give-up, (b) logs the last reverse call each listener answered and any
-  nonzero invoke reply with its raw tail, and (c) leaves the zero-arg answer
-  semantics alone. It must be built from `main` (the GitHub workflow) and
-  the resulting kernel run as `slpi22`. Do not add SSR re-attach until the
-  trigger is known.
-- **Also worth checking without a build.** Map PDC line 51 to its sensor
-  GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by 17 ms, so
-  a DRDY/INT line enabled by the sensor PD is the first suspect. The vendor
-  configs give the DRI pins (read from `/vendor/etc/sensors/config` in TWRP):
-  AK0991x 119, ADUX1050 120, LSM6DS3C 9, TCS3701 120, VL53L1 26. IRQ 119 is
-  the first line to match against `sensors_pdc_irq_out[51]`. The SLPI DTB is
-  not in the split firmware (`slpi_cp.b00..b20` contain no FDT magic), so the
-  PDC line map has to come from the firmware's PDC config or a diagnostic run.
+  bring-up, not sensor state left across warm resets. At the time this
+  pointed at the sensor PDC output handler (then read as line 51); slpi22's
+  item 611 below shows the abort is in FastRPC instead.**
+- **slpi22 and item 611: the DSP aborts in FastRPC, not in the PDC handler
+  (2026-12-10).** Kernel 0168 (`4a65ec95…`), same ADT and args, cold boot.
+  Root pd 0 attached 239.775, sensor pd 2 239.778; opens/registration/init2
+  239.780-239.783; root `next2` (ctx `0x90`) 239.784; sensor registry reads
+  to 240.010 (last `fread` 233 bytes, `ak0991x_0.mag.config`); the root
+  `next2` returned at 240.011; give-up 240.028, i.e. +4.227 s after kernel
+  start. The 4 KB SMEM item 611 (parsed into `$TMP/slpi22-611.bin`) is the
+  DSP's own QuRT exception:
+  `Failure:EX:kernel:0x0:irq150:0xb9:PC=0xb0041c28:Registers:SP=0xb0619b00:
+  FP=0xb0619b20:PC=0xb0041c28:SSR=0x00000000:BADVA=0x00000001:
+  LR=0xb01a9ab8:StackDump from:0xb0619b00 to:0xb0619d30:` plus 140 words.
+  Each frame is `[FP]` = old FP and `[FP+4]` = return address (the earlier
+  `[FP+8]` reading was wrong); the chain is
+  `b0619b20→b0619b30→b0619b60→b0619b88→b0619c08→b0619c40→b0619c78→
+  b0619cb8→b0619d28`. The return addresses are b04 `+0x11bc20` (the signal
+  logger `0x7c9e0`, r0=6), b04 `+0x107930` (return from `ERR_FATAL` at
+  `0x10792c` inside `ftq_enqueue_on_group_thread_locked`), then `+0x107f88`,
+  `+0x102f74`, `+0xa503c`, `+0xa7044`, `+0xae180`, `+0xadee0`, and b07
+  `+0x16888` (thread exit). Stack words b0619b18/b0619b1c are
+  `b031dc10`/`b031dcb7`: the assert string
+  `fastrpc_thread_queue.c:98 !th->lmsg.pending` and the function name
+  `ftq_enqueue_on_group_thread_locked`. The disassembly (b04 `0x107838`)
+  confirms `th+0x58 != 0` branches to that `ERR_FATAL`; `BADVA=1` and the
+  invalid storage access are the termination path, not the initiating fault.
+  So a FastRPC listener message was enqueued while `th->lmsg.pending` was
+  still set; vector 150 is where the DSP delivered its own abort.
+- **The zero-arg call is the root `next2`'s only reply (slpi22).** At
+  240.011 s the root `next2` returned a call `handle 0, method 0, sc 0`
+  (0 in, 0 out, 0 bytes) with ctx `0xb06cf3f0` — the root listener handle
+  that `remotectl_open("adsp_default_listener")` had returned. The AP
+  answered `FR_EBADPARM` and re-armed `next2` (ctx `0xa0`) in the same
+  millisecond; the DSP gave up 17 ms later. There are two readings: a real
+  teardown `apps_remotectl_open` with an empty name (the open-source
+  hexagonrpc listener also answers `AEE_EBADPARM` for a 0-arg open, but
+  `run_fastrpc_listener` then breaks out of its loop instead of re-arming),
+  or a no-call completion whose output slot was not written. The second is
+  possible because `0xb06cf3f0` is also exactly the stale content of the
+  next2 output slot: the root `remotectl_open` wrote `{handle, error}` =
+  `{0xb06cf3f0, 0}` at slot 2 (`0x600`), which the next2 reuses. Our
+  `FR_EBADPARM` value `0x0e` is the correct AP-side `AEE_EBADPARM`
+  (`AEE_EOFFSET` is 0 off Hexagon).
+- **Next (0169, ready to build).** `xnu/patches/0169-cepheus-slpi-next2.patch`
+  (SHA-256 `32699419175961c5b78811d037a4da4902eaf0148a3c8dedcb74c83d29312920`,
+  on top of 0168) makes the next2 reply observable: before each invoke it
+  fills the 16-byte next2 output slot with a `0xa5` poison and cleans it to
+  memory, then logs the `nin` scalars, the reply length/retval, the raw
+  16-byte output and whether the DSP left the slot untouched. `fr169=0` keeps
+  0168's behaviour (no poison); `fr169=1` stops the listener without
+  answering or re-arming when the reply carried no call (or is the empty
+  handle-0/sc-0 call); `fr169=2` answers the empty call 0 and re-arms;
+  `fr169=3` answers it as before and delays the re-arm by 200 ms. Untouched
+  replies re-arm without an answer in modes 2/3. Run it as `slpi23` with
+  `fr169=1` first. Do not add SSR re-attach until the trigger is known.
+- **Also worth checking without a build.** Map sensor PDC output 25 to its
+  source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
+  17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.
+  The vendor configs give the DRI pins (read from
+  `/vendor/etc/sensors/config` in TWRP): AK0991x 119, ADUX1050 120,
+  LSM6DS3C 9, TCS3701 120, VL53L1 26. IRQ 119 is the first line to match
+  against `sensors_pdc_irq_out[25]`. The SLPI DTB is not in the split
+  firmware (`slpi_cp.b00..b20` contain no FDT magic), so the PDC line map
+  has to come from the firmware's PDC config or a diagnostic run. The AP's
+  live DTB has the `qcom,pdc-sm8150` node and the `glink_slpi` mailbox
+  (`mboxes = <0xb1 0x18>`, `interrupts = <0 0xaa 1>`), which is the other
+  candidate for the vector-150 source.
 
 **4. GPS.**
 - **Observation.** `locationd` runs and the dyld-cache authorization patch makes Maps

@@ -669,6 +669,36 @@ Of the ~81 original ios-sweet kernel patches:
   the give-up; log the last reverse call each listener answered (handle, `sc`,
   in/out sizes, result) and any nonzero invoke reply with its raw tail. The
   zero-argument answer semantics are unchanged.
+- 0168 tested (slpi22, kernel `4a65ec95...`): the root pd 0 attached at
+  239.775 s and the sensor pd 2 at 239.778 s; both listeners opened, registered
+  and ran `init2` by 239.783 s. The root `next2` (ctx `0x90`) went out at
+  239.784 s and the sensor PD read its ADUX1050/AK0991x registry files until
+  240.010 s (`ak0991x_0.mag.config`, 233 bytes). At 240.011 s the root `next2`
+  returned a call `handle 0, method 0, sc 0` with ctx `0xb06cf3f0` (the root
+  listener handle) and `req 0`; the AP answered `AEE_EBADPARM` (`0xe`) and
+  re-armed at once (ctx `0xa0`). The DSP gave up at 240.028 s, 4.227 s after
+  kernel start. The 4 KB SMEM item 611 shows the DSP's own QuRT exception
+  `EX:kernel:0x0:irq150:0xb9:PC=0xb0041c28`; its FP chain returns through
+  `ERR_FATAL` at b04 `0x10792c` in `ftq_enqueue_on_group_thread_locked`, and
+  the stack holds `fastrpc_thread_queue.c:98 !th->lmsg.pending` and the
+  function name. The interrupt/thread-exit path is the termination path, not
+  the initiating fault: a FastRPC listener message was enqueued while one was
+  still pending. The 175-name blob at b04 `0x1300a8` is grouped by block, not
+  in vector order; the b05 `{name, tag}` table at `0xdb74` maps
+  `sensors_pdc_irq_out[N]` to vector `125+N`, so vector 150 is `[25]`, not
+  `[51]`. Suspicion to test: `0xb06cf3f0` is also exactly what slot 2 held
+  from the earlier root `remotectl_open` (`{handle=0xb06cf3f0, error=0}`), so
+  the "call" may be the slot's stale bytes after a reply that carried no
+  output buffer.
+- 0169 SLPI next2 probe (diagnostic, on top of 0168): before each `next2`
+  invoke it fills the 16-byte output slot with `0xa5` and cleans it to memory;
+  after a retval-0 reply it logs the reply length, retval and raw output
+  bytes, and whether the slot is untouched. `fr169=0` keeps 0168's behaviour
+  (no poison). `fr169=1` stops the listener without answering or re-arming
+  when the reply carried no call (or is the empty handle-0/sc-0 call);
+  `fr169=2` answers the empty call 0 and re-arms; `fr169=3` answers it as
+  before and delays the re-arm by 200 ms. Untouched replies re-arm without an
+  answer in modes 2 and 3. The first run is `slpi23` with `fr169=1`.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the
