@@ -612,9 +612,24 @@ the cause candidate and the next experiment.
   SENSOR DSP IS UP AND LINKED", node 9, 9 services at 174.838 s. No abort
   through the end of the log at 229.271 s, ~59.6 s after the pd attach
   (previous give-ups were 4.2 s after attach). The phone was then rebooted
-  to fastboot by hand, not by a crash. Next: confirm over a longer run; the
-  TCS3701 `brightness` file will only be read once a client enables ALS.
-  Do not add SSR re-attach yet.
+  to fastboot by hand, not by a crash. The TCS3701 `brightness` file will
+  only be read once a client enables ALS.
+- **0170 holds for 330 s (slpi25, 2026-12-10).** Same kernel (`7a0475bf…`),
+  cold boot, `fr169=1`, 600 s planned. The xnu ring's first line is at
+  34.443 s (time spent in fastboot before `fastboot boot`), so compare
+  offsets within a run, not across runs. Root `next2` untouched at 38.928 s
+  and the root listener stopped; pd 2 attached at 38.634 s, read
+  `max_brightness` (`fread 5 of 512`, EOF), closed it, and parked in the
+  normal idle `next2` (ctx `0x662`) at 47.401 s. Step 11's SSC report 34
+  again named `ambient_light`; the board logged "THE SENSOR DSP IS UP AND
+  LINKED" at 44.346 s. No `irq150`, no `EX:kernel`, no item 611 dump, and
+  no adsp line at all through the manual reboot at ~369 s — 330 s after
+  attach (slpi24: 59.6 s). A userspace `com.apple.VoiceM` crash at
+  367.47 s is the only crash in the log and is not the DSP. The run script
+  itself had been killed at its 120 s shell timeout, so the probe/TWRP log
+  pull was done by hand. Next: `fr169=2` keeps the root listener alive by
+  re-arming untouched replies; adopt it permanently only if it also avoids
+  the FTQ assertion.
 - **Also worth checking without a build.** Map sensor PDC output 25 to its
   source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
   17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.

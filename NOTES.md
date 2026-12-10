@@ -727,6 +727,16 @@ Of the ~81 original ios-sweet kernel patches:
   ~59.6 s after attach. The phone was rebooted to fastboot by hand. Next:
   longer stability run; the TCS3701 `brightness` file is read only when a
   client starts ALS.
+- 2026-12-10 slpi25 (same kernel, `fr169=1`, cold boot, 600 s planned): the
+  xnu ring starts at 34.443 s (fastboot time before `fastboot boot`), so
+  only within-run deltas are comparable. Root `next2` untouched at 38.928 s
+  and listener stopped; pd 2 read `max_brightness` at 47.396 s and parked
+  in idle `next2` (ctx `0x662`) at 47.401 s; SSC report 34 named
+  `ambient_light`; board logged the DSP linked at 44.346 s. No `irq150`,
+  `EX:kernel` or item-611 dump, and no adsp lines through the manual reboot
+  at ~369 s (330 s after attach). A userspace `com.apple.VoiceM` crash at
+  367.47 s is unrelated. The run script had been killed at its 120 s shell
+  timeout, so the probe/TWRP pull was done by hand. Next: test `fr169=2`.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the
