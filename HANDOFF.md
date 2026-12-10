@@ -1,6 +1,6 @@
 # Handoff: iOS on Xiaomi Mi 9 (cepheus)
 
-Last updated **2026-12-09** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
+Last updated **2026-12-10** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
 (hardware facts, test loop, bootloader rules).
 
 ## Start here (next session)
@@ -82,6 +82,15 @@ the cause candidate and the next experiment.
   every map/full/clear pass). No kernel flash is needed.
 
 **3. Auto-brightness and rotation (shared sensor prerequisite).**
+- **Newest state (2026-12-10, 0171 in the tree).** 0170 holds with
+  `fr169=1`: the DSP stays up 330 s, the sensor PD reads `max_brightness`,
+  and the SSC answers the SUID query with the `ambient_light` data type but
+  no UIDs until its registry finishes (~3 s after step 11 starts). 0171
+  polls the `registry` and `ambient_light` SUIDs, parses the attributes,
+  enables ALS, and logs the lux reports; it is committed and needs the `xnu`
+  workflow build and a sensors boot (`slpi=1 fr169=1 cepheuscharger=9
+  sweetusb=2 sweetmtl=2 battmgr=0`, display-safe touch args). `fr169=2` is
+  not the policy: slpi26's re-arm fatal'd the DSP 17 ms later.
 - **Observation.** The kernel publishes the fake `AppleARMBacklight` and drives the panel
   DCS `0x51`; the panel brightness path exists. There is **no** ambient-light or
   accelerometer driver in the tree. The live DTB exposes no AP-side ALS/accelerometer
@@ -639,8 +648,29 @@ the cause candidate and the next experiment.
   words, not a new event. The sensor core linked late this boot (54.457 s,
   14.5 s after the kernel began on it), so step 11's SSC query at 49.456 s
   missed it and timed out after 5 s; no `ambient_light` report this run (the
-  link itself reported node 9, 9 services). Adopt `fr169=2` as the candidate
-  permanent policy; the ALS run must query after the link or retry.
+  link itself reported node 9, 9 services). **Correction (the same log):**
+  `adsp: link: THE AUDIO DSP SAYS IT HAS GIVEN UP ("slave-kernel" = 0x7)` at
+  44.062 s, 17 ms after the second re-arm; `0x7` has `DSP_FATAL` (bit 0), so
+  `fr169=2` killed the DSP (it passed the initial `prev_result` =
+  `0xffffffff` back to it). Do not adopt `fr169=2`; `fr169=1` stays. The
+  "UP AND LINKED at 54.457 s" is step 11's timeout, not a link event.
+- **0171 polls the SSC and enables the ALS (in the tree, 2026-12-10).**
+  `xnu/patches/0171-cepheus-slpi-ssc-als-enable.patch` (SHA-256
+  `e516e1e1…`) replaces step 11's single SUID request with libssc's flow:
+  poll the `registry` SUID (512, placeholder UID) for up to 15 s, then poll
+  `ambient_light` for up to 30 s and take the first non-empty
+  `SscSuidResponse` (768); request attributes (1, answer 128) and decode
+  name 0, available 3, sample rate 6, stream type 16 through the response's
+  `entries` field (1) -> `SscAttr` -> `SscAttrArrayValue` -> `SscAttrValue`;
+  keep the first advertised sample rate; enable on change (514) or
+  continuously (513, that rate or 5 Hz); decode the 1025 `SscLightResponse`
+  reports (repeated float intensity, accuracy) and log milli-lux. The
+  message shapes were checked against libssc's protobuf schema and the
+  parser passes a host test with synthetic messages. Keep `fr169=1`. The
+  slpi25 timeline is why: step 11 began at 44.343 s, the registry reads ran
+  until 47.401 s, so the old one-shot query was ~3 s early. Not built
+  locally (no Xcode on this Mac); the next step is the `xnu` workflow and a
+  sensors boot.
 - **Also worth checking without a build.** Map sensor PDC output 25 to its
   source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
   17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.

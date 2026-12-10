@@ -745,6 +745,32 @@ Of the ~81 original ios-sweet kernel patches:
   it), so step 11's query at 49.456 s timed out; no `ambient_light` report.
   The phone was rebooted by hand at ~90 s. `fr169=2` is the candidate
   permanent policy; query SSC after the link or retry in the ALS run.
+- 2026-12-10 slpi26 correction: the same log has
+  `adsp: link: THE AUDIO DSP SAYS IT HAS GIVEN UP ("slave-kernel" = 0x7)`
+  at 44.062 s, 17 ms after the second `fr169=2` re-arm. `0x7` has
+  `DSP_FATAL` (bit 0), so the re-arm did not keep the DSP alive: it passed
+  `prev_result` = `0xffffffff` (the listener's initial -1) back to the DSP
+  and the DSP aborted (no new item-611 dump). `fr169=1` stays the policy
+  (slpi24/25): stop the root listener on an untouched reply; the sensor
+  PD's own listener keeps serving files and the SSC service stays up.
+- 0171 (on top of 0170): step 11 polls instead of one shot. It sends
+  libssc's readiness SUID request for `registry` (512, placeholder UID
+  `0xabababababababab`) once a second for up to 15 s, then asks for
+  `ambient_light` once a second for up to 30 s; the first non-empty
+  `SscSuidResponse` (msg 768, data type + `SscUid`) gives the sensor's UID.
+  It then requests the attributes (1), decodes `SscAttrResponse` (128:
+  name 0, available 3, sample rate 6, stream type 16). Each attribute is an
+  `SscAttr` entry (field 1 of the response) with id 1 and values 2, the
+  values an `SscAttrArrayValue` (repeated `SscAttrValue` in field 1), and a
+  value carries string 2, float 3, fixed64 4 (a varint 4 is accepted too)
+  or bool 5. The first positive sample rate is kept. It enables with 514 (on change) or 513 (continuous,
+  that rate or 5 Hz). `SscLightResponse` reports (1025: repeated float
+  intensity, accuracy) are logged in milli-lux. The outer
+  `SscClientResponse`/`SscClientResponseBody` (uid 1, msg_id 1, timestamp
+  2, msg 3) is parsed too. Host-tested against synthetic libssc-layout
+  messages (`registry`/`ambient_light` SUID, attributes, measurement,
+  enable). Patch SHA-256
+  `e516e1e1866a9d27b7355f5751af3053fb4b0fa56766153556226d514a977132`.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

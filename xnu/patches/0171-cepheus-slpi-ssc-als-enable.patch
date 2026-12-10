@@ -1,0 +1,787 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index 8bba307..8ae6378 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -5124,18 +5124,37 @@ step_qrtr(void)
+  * (0x10) and the service's answer (0x11); sensor data and the sensor core's own questions arrive as
+  * indications 0x21/0x22.
+  *
+- * The first request is the SUID sensor's: its UID is the placeholder 0xabab... in both halves, and
+- * its message 512 asks for the sensors of a data type ("ambient_light" here). The sensor core's own
+- * sensor_process asks the AP for its registry over this service; a client that is there to be asked
+- * is what this step adds (see the watchdog note in HANDOFF.md).
++ * The sensor core parses its registry over FastRPC after the link comes up, so a SUID request sent at
++ * once is answered with the data type but no UIDs.  libssc polls the "registry" SUID until one is
++ * there, then discovers the sensor it wants; this step does the same.  Once the ambient light sensor's
++ * UID is known, its attributes say whether it streams continuously, and it is enabled (513/514); the
++ * measurements (1025) and the backlight reads that follow stay on this client.
+  */
+ #define SSC_SERVICE             0x190u
+ #define SSC_CONTROL             0x20u
+ #define SSC_REPORT_SMALL        0x21u
+ #define SSC_REPORT_LARGE        0x22u
+ 
++#define SSC_MSG_ATTR_REQUEST        1u
++#define SSC_MSG_ATTR_RESPONSE       128u
++#define SSC_MSG_SUID_REQUEST        512u
++#define SSC_MSG_ENABLE_CONTINUOUS   513u
++#define SSC_MSG_ENABLE_ON_CHANGE    514u
++#define SSC_MSG_ENABLE_RESPONSE     768u
++#define SSC_MSG_MEASUREMENT         1025u
++
++#define SSC_UID_PLACEHOLDER     0xababababababababull
++
+ static volatile uint32_t ssc_port, ssc_answered, ssc_answer;
+ static volatile uint32_t ssc_client_low, ssc_client_high, ssc_reports;
++static uint32_t ssc_node, ssc_svc_port;
++static uint32_t ssc_suid_ready, ssc_attrs_ready, ssc_enable_answered;
++static uint64_t ssc_suid_low, ssc_suid_high;
++static uint32_t ssc_stream_type = 1, ssc_available = 1;
++static uint32_t ssc_sample_rate_milli;
++static char ssc_sensor_name[32];
++static char ssc_wait_type[24];
++static uint32_t ssc_measurements;
+ 
+ static void
+ pb_varint(uint8_t *buf, uint32_t *at, uint64_t value)
+@@ -5180,30 +5199,150 @@ pb_bytes(uint8_t *buf, uint32_t *at, uint32_t field, const void *data, uint32_t
+ 	*at += length;
+ }
+ 
+-/* SscClientRequest for the SUID sensor: the request's body is an SscSuidRequest for one data type. */
++/* A reader for the sensor core's replies (the writer above is the request side). */
++struct ssc_pb {
++	const uint8_t *p;
++	const uint8_t *end;
++};
++
++static bool
++ssc_pb_varint(struct ssc_pb *b, uint64_t *value)
++{
++	uint64_t out = 0;
++	uint32_t shift = 0;
++
++	while (b->p < b->end && shift < 64) {
++		uint8_t c = *b->p++;
++		out |= (uint64_t)(c & 0x7f) << shift;
++		if ((c & 0x80) == 0) {
++			*value = out;
++			return true;
++		}
++		shift += 7;
++	}
++	return false;
++}
++
++static bool
++ssc_pb_tag(struct ssc_pb *b, uint32_t *field, uint32_t *wire)
++{
++	uint64_t tag;
++
++	if (!ssc_pb_varint(b, &tag) || (tag >> 3) == 0) {
++		return false;
++	}
++	*field = (uint32_t)(tag >> 3);
++	*wire = (uint32_t)(tag & 7);
++	return true;
++}
++
++static bool
++ssc_pb_bytes(struct ssc_pb *b, uint32_t wire, const uint8_t **data, uint32_t *length)
++{
++	uint64_t len;
++
++	if (wire != 2 || !ssc_pb_varint(b, &len) || len > (uint64_t)(b->end - b->p)) {
++		return false;
++	}
++	*data = b->p;
++	*length = (uint32_t)len;
++	b->p += len;
++	return true;
++}
++
++static bool
++ssc_pb_skip(struct ssc_pb *b, uint32_t wire)
++{
++	uint64_t value;
++	const uint8_t *data;
++	uint32_t length;
++
++	switch (wire) {
++	case 0:
++		return ssc_pb_varint(b, &value);
++	case 1:
++		if (b->end - b->p < 8) {
++			return false;
++		}
++		b->p += 8;
++		return true;
++	case 2:
++		return ssc_pb_bytes(b, wire, &data, &length);
++	case 5:
++		if (b->end - b->p < 4) {
++			return false;
++		}
++		b->p += 4;
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static uint32_t
+-ssc_request(uint8_t *protobuf, const char *type)
++ssc_pb_fixed32(const uint8_t *p)
+ {
+-	uint8_t uid[32], config[16], body[80], suid[80];
+-	uint32_t at = 0, uid_at = 0, config_at = 0, body_at = 0, suid_at = 0;
+-	uint64_t placeholder = 0xababababababababull;
++	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
++}
+ 
+-	pb_fixed64(uid, &uid_at, 1, placeholder);
+-	pb_fixed64(uid, &uid_at, 2, placeholder);
++static uint64_t
++ssc_pb_fixed64(const uint8_t *p)
++{
++	uint64_t value = 0;
++
++	for (unsigned i = 0; i < 8; i++) {
++		value |= (uint64_t)p[i] << (8 * i);
++	}
++	return value;
++}
++
++static float
++ssc_pb_float(const uint8_t *p)
++{
++	union {
++		uint32_t bits;
++		float value;
++	} u;
++
++	u.bits = ssc_pb_fixed32(p);
++	return u.value;
++}
++
++/* SscClientRequest around one sensor message. */
++static uint32_t
++ssc_client_request(uint8_t *protobuf, uint64_t low, uint64_t high, uint32_t msg_id, const uint8_t *body,
++    uint32_t body_length)
++{
++	uint8_t uid[32], config[16], payload[160];
++	uint32_t at = 0, uid_at = 0, config_at = 0, payload_at = 0;
++
++	pb_fixed64(uid, &uid_at, 1, low);
++	pb_fixed64(uid, &uid_at, 2, high);
+ 	pb_tag(config, &config_at, 1, 0);
+ 	pb_varint(config, &config_at, 1);               /* processor = APSS */
+ 	pb_tag(config, &config_at, 2, 0);
+ 	pb_varint(config, &config_at, 0);               /* suspend_mode = WAKEUP */
+-	pb_bytes(suid, &suid_at, 1, type, (uint32_t)strlen(type));
+-	pb_tag(suid, &suid_at, 2, 0);
+-	pb_varint(suid, &suid_at, 0);                   /* enable_updates = false */
+-	pb_tag(suid, &suid_at, 3, 0);
+-	pb_varint(suid, &suid_at, 1);                   /* only_default_values = true */
+-	pb_bytes(body, &body_at, 2, suid, suid_at);     /* request.msg */
++	if (body != NULL && body_length != 0) {
++		pb_bytes(payload, &payload_at, 2, body, body_length);
++	}
+ 	pb_bytes(protobuf, &at, 1, uid, uid_at);
+-	pb_fixed32(protobuf, &at, 2, 512);              /* SNS_SUID_MSGID_SNS_SUID_REQ */
++	pb_fixed32(protobuf, &at, 2, msg_id);
+ 	pb_bytes(protobuf, &at, 3, config, config_at);
+-	pb_bytes(protobuf, &at, 4, body, body_at);
++	pb_bytes(protobuf, &at, 4, payload, payload_at);
++	return at;
++}
++
++/* SscSuidRequest for one data type; only_default_values=true as libssc's discover. */
++static uint32_t
++ssc_suid_request(uint8_t *body, const char *type)
++{
++	uint32_t at = 0;
++
++	pb_bytes(body, &at, 1, type, (uint32_t)strlen(type));
++	pb_tag(body, &at, 2, 0);
++	pb_varint(body, &at, 0);                        /* enable_updates = false */
++	pb_tag(body, &at, 3, 0);
++	pb_varint(body, &at, 1);                        /* only_default_values = true */
+ 	return at;
+ }
+ 
+@@ -5249,6 +5388,386 @@ ssc_log_protobuf(const uint8_t *data, uint32_t length)
+ 	}
+ }
+ 
++/* SscSuidResponse: data_type string, repeated SscUid. */
++static bool
++ssc_suid_parse(const uint8_t *data, uint32_t length, char *type, uint32_t type_size, uint64_t *low, uint64_t *high)
++{
++	struct ssc_pb b = { data, data + length };
++	bool have_type = false, have_uid = false;
++
++	type[0] = 0;
++	while (b.p < b.end) {
++		uint32_t field, wire;
++
++		if (!ssc_pb_tag(&b, &field, &wire)) {
++			break;
++		}
++		if (field == 1 && wire == 2) {
++			const uint8_t *s;
++			uint32_t n, copy;
++
++			if (!ssc_pb_bytes(&b, wire, &s, &n)) {
++				break;
++			}
++			copy = n < type_size - 1 ? n : type_size - 1;
++			memcpy(type, s, copy);
++			type[copy] = 0;
++			have_type = true;
++		} else if (field == 2 && wire == 2) {
++			const uint8_t *u;
++			uint32_t n;
++			struct ssc_pb ub;
++			uint64_t lo = 0, hi = 0;
++
++			if (!ssc_pb_bytes(&b, wire, &u, &n)) {
++				break;
++			}
++			ub.p = u;
++			ub.end = u + n;
++			while (ub.p < ub.end) {
++				uint32_t f, w;
++
++				if (!ssc_pb_tag(&ub, &f, &w)) {
++					break;
++				}
++				if (f == 1 && w == 1 && ub.end - ub.p >= 8) {
++					lo = ssc_pb_fixed64(ub.p);
++					ub.p += 8;
++				} else if (f == 2 && w == 1 && ub.end - ub.p >= 8) {
++					hi = ssc_pb_fixed64(ub.p);
++					ub.p += 8;
++				} else if (!ssc_pb_skip(&ub, w)) {
++					break;
++				}
++			}
++			if (!have_uid && (lo != 0 || hi != 0)) {
++				*low = lo;
++				*high = hi;
++				have_uid = true;
++			}
++		} else if (!ssc_pb_skip(&b, wire)) {
++			break;
++		}
++	}
++	return have_type && have_uid;
++}
++
++static void
++ssc_attribute_value(int32_t id, const uint8_t *data, uint32_t length)
++{
++	struct ssc_pb b = { data, data + length };
++
++	while (b.p < b.end) {
++		uint32_t field, wire;
++
++		if (!ssc_pb_tag(&b, &field, &wire)) {
++			break;
++		}
++		if (field == 2 && wire == 2) {
++			const uint8_t *s;
++			uint32_t n;
++
++			if (!ssc_pb_bytes(&b, wire, &s, &n)) {
++				break;
++			}
++			if (id == 0 && n < sizeof(ssc_sensor_name)) {
++				memcpy(ssc_sensor_name, s, n);
++				ssc_sensor_name[n] = 0;
++			}
++		} else if (field == 3 && wire == 5 && b.end - b.p >= 4) {
++			float value = ssc_pb_float(b.p);
++
++			b.p += 4;
++			if (id == 6 && value > 0.0f && ssc_sample_rate_milli == 0) {
++				ssc_sample_rate_milli = (uint32_t)(value * 1000.0f + 0.5f);
++			}
++		} else if (field == 4 && wire == 1 && b.end - b.p >= 8) {
++			uint64_t value = ssc_pb_fixed64(b.p);
++
++			b.p += 8;
++			if (id == 16) {
++				ssc_stream_type = (uint32_t)value;
++			}
++		} else if (field == 4 && wire == 0) {
++			uint64_t value;
++
++			if (!ssc_pb_varint(&b, &value)) {
++				break;
++			}
++			if (id == 16) {
++				ssc_stream_type = (uint32_t)value;
++			}
++		} else if (field == 5 && wire == 0) {
++			uint64_t value;
++
++			if (!ssc_pb_varint(&b, &value)) {
++				break;
++			}
++			if (id == 3) {
++				ssc_available = (uint32_t)value;
++			}
++		} else if (!ssc_pb_skip(&b, wire)) {
++			break;
++		}
++	}
++}
++
++/* SscAttrArrayValue: repeated SscAttrValue element (field 1), one value per entry. */
++static void
++ssc_attribute_array(int32_t id, const uint8_t *data, uint32_t length)
++{
++	struct ssc_pb b = { data, data + length };
++
++	while (b.p < b.end) {
++		uint32_t field, wire;
++
++		if (!ssc_pb_tag(&b, &field, &wire)) {
++			break;
++		}
++		if (field == 1 && wire == 2) {
++			const uint8_t *v;
++			uint32_t vn;
++
++			if (!ssc_pb_bytes(&b, wire, &v, &vn)) {
++				break;
++			}
++			ssc_attribute_value(id, v, vn);
++		} else if (!ssc_pb_skip(&b, wire)) {
++			break;
++		}
++	}
++}
++
++/* SscAttrResponse: repeated SscAttr { id, array of values }. */
++static void
++ssc_attr_parse(const uint8_t *data, uint32_t length)
++{
++	struct ssc_pb b = { data, data + length };
++
++	while (b.p < b.end) {
++		uint32_t field, wire;
++
++		if (!ssc_pb_tag(&b, &field, &wire)) {
++			break;
++		}
++		if (field == 1 && wire == 2) {
++			const uint8_t *a;
++			uint32_t n;
++			struct ssc_pb ab;
++			int32_t id = -1;
++
++			if (!ssc_pb_bytes(&b, wire, &a, &n)) {
++				break;
++			}
++			ab.p = a;
++			ab.end = a + n;
++			while (ab.p < ab.end) {
++				uint32_t f, w;
++
++				if (!ssc_pb_tag(&ab, &f, &w)) {
++					break;
++				}
++				if (f == 1 && w == 0) {
++					uint64_t value;
++
++					if (!ssc_pb_varint(&ab, &value)) {
++						break;
++					}
++					id = (int32_t)value;
++				} else if (f == 2 && w == 2) {
++					const uint8_t *v;
++					uint32_t vn;
++
++					if (!ssc_pb_bytes(&ab, w, &v, &vn)) {
++						break;
++					}
++					ssc_attribute_array(id, v, vn);
++				} else if (!ssc_pb_skip(&ab, w)) {
++					break;
++				}
++			}
++		} else if (!ssc_pb_skip(&b, wire)) {
++			break;
++		}
++	}
++}
++
++/* SscLightResponse: repeated float intensity, accuracy. */
++static void
++ssc_measurement_parse(const uint8_t *data, uint32_t length)
++{
++	struct ssc_pb b = { data, data + length };
++	uint32_t n = 0;
++	float first = 0.0f;
++	int32_t accuracy = -1;
++
++	while (b.p < b.end) {
++		uint32_t field, wire;
++
++		if (!ssc_pb_tag(&b, &field, &wire)) {
++			break;
++		}
++		if (field == 1 && wire == 5 && b.end - b.p >= 4) {
++			if (n == 0) {
++				first = ssc_pb_float(b.p);
++			}
++			n++;
++			b.p += 4;
++		} else if (field == 2 && wire == 0) {
++			uint64_t value;
++
++			if (!ssc_pb_varint(&b, &value)) {
++				break;
++			}
++			accuracy = (int32_t)value;
++		} else if (!ssc_pb_skip(&b, wire)) {
++			break;
++		}
++	}
++	if (n > 0) {
++		int milli = (int)(first * 1000.0f + (first < 0.0f ? -0.5f : 0.5f));
++
++		ssc_measurements++;
++		printf("adsp: ssc: ambient light %d m-lux (accuracy %d), %u reports\n", milli, accuracy,
++		    ssc_measurements);
++	}
++}
++
++static void
++ssc_handle_body(uint64_t uid_low, uint64_t uid_high, const uint8_t *data, uint32_t length)
++{
++	struct ssc_pb b = { data, data + length };
++	uint32_t msg_id = 0;
++	const uint8_t *msg = NULL;
++	uint32_t msg_length = 0;
++
++	while (b.p < b.end) {
++		uint32_t field, wire;
++
++		if (!ssc_pb_tag(&b, &field, &wire)) {
++			break;
++		}
++		if (field == 1 && wire == 5 && b.end - b.p >= 4) {
++			msg_id = ssc_pb_fixed32(b.p);
++			b.p += 4;
++		} else if (field == 3 && wire == 2) {
++			if (!ssc_pb_bytes(&b, wire, &msg, &msg_length)) {
++				break;
++			}
++		} else if (!ssc_pb_skip(&b, wire)) {
++			break;
++		}
++	}
++	if (msg_id == SSC_MSG_ENABLE_RESPONSE && uid_low == ssc_suid_low && uid_high == ssc_suid_high) {
++		printf("adsp: ssc: the ambient light sensor is enabled\n");
++		os_atomic_store(&ssc_enable_answered, 1, release);
++		return;
++	}
++	if (msg == NULL) {
++		return;
++	}
++
++	if (msg_id == SSC_MSG_ENABLE_RESPONSE && uid_low == SSC_UID_PLACEHOLDER && uid_high == SSC_UID_PLACEHOLDER) {
++		char type[40];
++		uint64_t low = 0, high = 0;
++
++		if (ssc_suid_parse(msg, msg_length, type, sizeof(type), &low, &high)) {
++			if (strcmp(type, ssc_wait_type) == 0) {
++				ssc_suid_low = low;
++				ssc_suid_high = high;
++				printf("adsp: ssc: the \"%s\" sensor's UID is %#llx %#llx\n", type,
++				    (unsigned long long)low, (unsigned long long)high);
++				os_atomic_store(&ssc_suid_ready, 1, release);
++			} else {
++				printf("adsp: ssc: \"%s\" is there (waiting for \"%s\")\n", type, ssc_wait_type);
++			}
++		} else {
++			printf("adsp: ssc: \"%s\" has no UID yet\n", type);
++			ssc_log_protobuf(msg, msg_length);
++		}
++		return;
++	}
++	if (msg_id == SSC_MSG_ATTR_RESPONSE && uid_low == ssc_suid_low && uid_high == ssc_suid_high) {
++		ssc_attr_parse(msg, msg_length);
++		printf("adsp: ssc: attributes: name \"%s\", stream %u, rate %u.%03u Hz, available %u\n",
++		    ssc_sensor_name, ssc_stream_type, ssc_sample_rate_milli / 1000, ssc_sample_rate_milli % 1000,
++		    ssc_available);
++		os_atomic_store(&ssc_attrs_ready, 1, release);
++		return;
++	}
++	if (msg_id == SSC_MSG_MEASUREMENT && uid_low == ssc_suid_low && uid_high == ssc_suid_high) {
++		ssc_measurement_parse(msg, msg_length);
++		return;
++	}
++	printf("adsp: ssc: message %u for %#llx %#llx (%u bytes), not one this knows\n", msg_id,
++	    (unsigned long long)uid_low, (unsigned long long)uid_high, msg_length);
++	ssc_log_protobuf(msg, msg_length);
++}
++
++/* SscClientResponse: the sensor UID and one or more reply bodies. */
++static void
++ssc_handle_report(const uint8_t *data, uint32_t length)
++{
++	struct ssc_pb b = { data, data + length };
++	uint64_t uid_low = 0, uid_high = 0;
++	const uint8_t *bodies[8];
++	uint32_t body_lengths[8];
++	uint32_t n = 0;
++
++	while (b.p < b.end) {
++		uint32_t field, wire;
++
++		if (!ssc_pb_tag(&b, &field, &wire)) {
++			break;
++		}
++		if (field == 1 && wire == 2) {
++			const uint8_t *u;
++			uint32_t un;
++			struct ssc_pb ub;
++
++			if (!ssc_pb_bytes(&b, wire, &u, &un)) {
++				break;
++			}
++			ub.p = u;
++			ub.end = u + un;
++			while (ub.p < ub.end) {
++				uint32_t f, w;
++
++				if (!ssc_pb_tag(&ub, &f, &w)) {
++					break;
++				}
++				if (f == 1 && w == 1 && ub.end - ub.p >= 8) {
++					uid_low = ssc_pb_fixed64(ub.p);
++					ub.p += 8;
++				} else if (f == 2 && w == 1 && ub.end - ub.p >= 8) {
++					uid_high = ssc_pb_fixed64(ub.p);
++					ub.p += 8;
++				} else if (!ssc_pb_skip(&ub, w)) {
++					break;
++				}
++			}
++		} else if (field == 2 && wire == 2) {
++			const uint8_t *body;
++			uint32_t body_length;
++
++			if (!ssc_pb_bytes(&b, wire, &body, &body_length)) {
++				break;
++			}
++			if (n < 8) {
++				bodies[n] = body;
++				body_lengths[n] = body_length;
++				n++;
++			}
++		} else if (!ssc_pb_skip(&b, wire)) {
++			break;
++		}
++	}
++
++	for (uint32_t i = 0; i < n; i++) {
++		ssc_handle_body(uid_low, uid_high, bodies[i], body_lengths[i]);
++	}
++}
++
+ static void
+ ssc_input(uint32_t from_node, uint32_t from_port, const uint8_t *data, uint32_t length)
+ {
+@@ -5293,7 +5812,6 @@ ssc_input(uint32_t from_node, uint32_t from_port, const uint8_t *data, uint32_t
+ 		return;
+ 	}
+ 	if (type == 4 && (message == SSC_REPORT_SMALL || message == SSC_REPORT_LARGE)) {
+-		uint64_t client = 0;
+ 		const uint8_t *protobuf = NULL;
+ 		uint32_t protobuf_length = 0;
+ 
+@@ -5304,11 +5822,7 @@ ssc_input(uint32_t from_node, uint32_t from_port, const uint8_t *data, uint32_t
+ 			if (at + 3 + size > length) {
+ 				break;
+ 			}
+-			if (tlv == 0x01 && size >= 8) {
+-				for (unsigned i = 0; i < 8; i++) {
+-					client |= (uint64_t)value[i] << (8 * i);
+-				}
+-			} else if (tlv == 0x02 && size >= 2) {
++			if (tlv == 0x02 && size >= 2) {
+ 				protobuf_length = value[0] | value[1] << 8;
+ 				if (protobuf_length > size - 2) {
+ 					protobuf_length = size - 2;
+@@ -5318,31 +5832,57 @@ ssc_input(uint32_t from_node, uint32_t from_port, const uint8_t *data, uint32_t
+ 			at += 3 + size;
+ 		}
+ 		ssc_reports++;
+-		printf("adsp: ssc: report %u from the service (client %#llx, %u bytes of protobuf)\n", message,
+-		    (unsigned long long)client, protobuf_length);
+ 		if (protobuf != NULL) {
+-			ssc_log_protobuf(protobuf, protobuf_length);
++			ssc_handle_report(protobuf, protobuf_length);
+ 		}
+ 		return;
+ 	}
+ 	printf("adsp: ssc: QMI type %u, message %#x, %u bytes: not one this knows\n", type, message, length);
+ }
+ 
++static bool
++ssc_send(uint32_t transaction, uint64_t low, uint64_t high, uint32_t msg_id, const uint8_t *body, uint32_t body_length)
++{
++	uint8_t protobuf[256], qmi[320];
++	uint32_t length;
++
++	length = ssc_client_request(protobuf, low, high, msg_id, body, body_length);
++	length = qmi_control(qmi, transaction, protobuf, length);
++	return hakios_adsp_qrtr_send(ssc_port, ssc_node, ssc_svc_port, qmi, length);
++}
++
++static bool
++ssc_wait_flag(uint32_t *flag, uint32_t milliseconds)
++{
++	uint64_t began = now_us();
++
++	while (os_atomic_load(flag, acquire) == 0 && now_us() - began < (uint64_t)milliseconds * 1000) {
++		sleep_ms(1);
++	}
++	return os_atomic_load(flag, acquire) != 0;
++}
++
+ static bool
+ step_ssc(void)
+ {
+-	uint8_t protobuf[128], qmi[256];
+-	uint32_t node = 0, port = 0, length;
++	uint8_t body[80];
++	uint32_t node = 0, port = 0, length, tries, rate_milli;
+ 	uint64_t began;
+ 
+ 	if (!glink.channel[CHANNEL_QRTR].open) {
+ 		return false;
+ 	}
+-	announce("ask the sensor core's SSC service (0x190) over QRTR for the ambient light sensor's UID, as libssc does");
+-	if (!hakios_adsp_qrtr_find(SSC_SERVICE, 1, 0, &node, &port)) {
+-		printf("adsp: %u: the sensor core has not told of service %#x\n", step, SSC_SERVICE);
++	announce("wait for the sensor core's SSC service (0x190), then find and enable its ambient light sensor, as libssc does");
++	began = now_us();
++	while (!hakios_adsp_qrtr_find(SSC_SERVICE, 1, 0, &node, &port) && now_us() - began < 30000000ull) {
++		sleep_ms(100);
++	}
++	if (port == 0) {
++		printf("adsp: %u: the sensor core has not told of service %#x after 30 s\n", step, SSC_SERVICE);
+ 		return true;
+ 	}
++	ssc_node = node;
++	ssc_svc_port = port;
+ 	if (ssc_port == 0) {
+ 		ssc_port = hakios_adsp_qrtr_open(ssc_input);
+ 	}
+@@ -5350,23 +5890,87 @@ step_ssc(void)
+ 		printf("adsp: %u: no QRTR client port for the SSC\n", step);
+ 		return true;
+ 	}
+-	length = ssc_request(protobuf, "ambient_light");
+-	length = qmi_control(qmi, 1, protobuf, length);
+-	ssc_answered = 0;
+-	if (!hakios_adsp_qrtr_send(ssc_port, node, port, qmi, length)) {
+-		printf("adsp: %u: the request did not go\n", step);
++	printf("adsp: %u: the SSC is at node %u port %u\n", step, node, port);
++
++	/*
++	 * libssc's service-ready probe first: the sensor core answers a SUID request for "registry"
++	 * with an empty UID list until its database is loaded.  Poll it, but do not depend on this
++	 * firmware exposing the data type: fall through to the request that matters either way.
++	 */
++	strlcpy(ssc_wait_type, "registry", sizeof(ssc_wait_type));
++	for (tries = 0; tries < 15; tries++) {
++		os_atomic_store(&ssc_suid_ready, 0, relaxed);
++		length = ssc_suid_request(body, "registry");
++		if (!ssc_send(0x100 + tries, SSC_UID_PLACEHOLDER, SSC_UID_PLACEHOLDER, SSC_MSG_SUID_REQUEST, body, length)) {
++			printf("adsp: %u: the registry SUID request did not go\n", step);
++			return true;
++		}
++		if (ssc_wait_flag(&ssc_suid_ready, 1000)) {
++			break;
++		}
++	}
++	if (os_atomic_load(&ssc_suid_ready, acquire)) {
++		printf("adsp: %u: the sensor core's registry is up\n", step);
++	} else {
++		printf("adsp: %u: no registry sensor after 15 s; asking for the ambient light sensor anyway\n", step);
++	}
++
++	strlcpy(ssc_wait_type, "ambient_light", sizeof(ssc_wait_type));
++	for (tries = 0; tries < 30; tries++) {
++		os_atomic_store(&ssc_suid_ready, 0, relaxed);
++		length = ssc_suid_request(body, "ambient_light");
++		if (!ssc_send(0x200 + tries, SSC_UID_PLACEHOLDER, SSC_UID_PLACEHOLDER, SSC_MSG_SUID_REQUEST, body, length)) {
++			printf("adsp: %u: the ambient light SUID request did not go\n", step);
++			return true;
++		}
++		if (ssc_wait_flag(&ssc_suid_ready, 1000)) {
++			break;
++		}
++	}
++	if (!os_atomic_load(&ssc_suid_ready, acquire)) {
++		printf("adsp: %u: no ambient light sensor was announced after 30 s\n", step);
+ 		return true;
+ 	}
+-	printf("adsp: %u: %u bytes of QMI to service %#x at node %u port %u; waiting for the answer\n", step, length, SSC_SERVICE,
+-	    node, port);
+-	began = now_us();
+-	while (ssc_answered == 0 && now_us() - began < 5000000) {
+-		sleep_ms(1);
++
++	ssc_sensor_name[0] = 0;
++	os_atomic_store(&ssc_attrs_ready, 0, relaxed);
++	uint32_t n = 0;
++	pb_tag(body, &n, 2, 0);
++	pb_varint(body, &n, 0);                         /* enable_updates = false */
++	if (!ssc_send(0x300, ssc_suid_low, ssc_suid_high, SSC_MSG_ATTR_REQUEST, body, n)) {
++		printf("adsp: %u: the attribute request did not go\n", step);
++		return true;
++	}
++	if (!ssc_wait_flag(&ssc_attrs_ready, 3000)) {
++		printf("adsp: %u: no attribute answer after 3 s; trying on-change anyway\n", step);
++	}
++
++	os_atomic_store(&ssc_enable_answered, 0, relaxed);
++	n = 0;
++	if (ssc_stream_type == 0) {
++		union {
++			float value;
++			uint32_t bits;
++		} rate;
++
++		rate_milli = ssc_sample_rate_milli != 0 ? ssc_sample_rate_milli : 5000;
++		rate.value = (float)rate_milli / 1000.0f;
++		pb_fixed32(body, &n, 1, rate.bits);
++		length = ssc_send(0x400, ssc_suid_low, ssc_suid_high, SSC_MSG_ENABLE_CONTINUOUS, body, n);
++		printf("adsp: %u: enabling the ambient light sensor continuously at %u.%03u Hz\n", step,
++		    rate_milli / 1000, rate_milli % 1000);
++	} else {
++		length = ssc_send(0x400, ssc_suid_low, ssc_suid_high, SSC_MSG_ENABLE_ON_CHANGE, NULL, 0);
++		printf("adsp: %u: enabling the ambient light sensor on change\n", step);
++	}
++	if (!length) {
++		printf("adsp: %u: the enable request did not go\n", step);
++		return true;
+ 	}
+-	if (ssc_answered == 0) {
+-		printf("adsp: %u: no answer after 5 s (the service may still be starting)\n", step);
++	if (ssc_wait_flag(&ssc_enable_answered, 3000)) {
++		printf("adsp: %u: the ambient light sensor is enabled\n", step);
+ 	} else {
+-		printf("adsp: %u: answered in %llu ms\n", step, (now_us() - began) / 1000);
++		printf("adsp: %u: no enable answer after 3 s; measurements may still arrive\n", step);
+ 	}
+ 	return true;
+ }
