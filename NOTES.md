@@ -717,7 +717,16 @@ Of the ~81 original ios-sweet kernel patches:
   `backlight-level` 6369). `kind 3` keeps them out of the registry/config
   directory listings. Patch SHA-256
   `7269921fe7aaf88b8043386c2fa3d0af39a1208866ca92c56f4f6013f1e8969e`.
-  Next run `slpi24` with `fr169=1`.
+- 2026-12-10 slpi24 (0170, kernel `7a0475bf…`, cold boot, `fr169=1`): the
+  root `next2` was untouched and its listener stopped, as in slpi23; no item
+  611/`irq150`. pd 2 opened `max_brightness`, read `2047\n` (5 bytes), got
+  EOF, closed it, and parked in `next2` at 177.936 s (normal idle wait).
+  Step 11's SSC query was answered by service `0x190` in 1 ms; report 34
+  names `ambient_light`, and the board logged "THE SENSOR DSP IS UP AND
+  LINKED" (node 9, 9 services) at 174.838 s. No abort through 229.271 s,
+  ~59.6 s after attach. The phone was rebooted to fastboot by hand. Next:
+  longer stability run; the TCS3701 `brightness` file is read only when a
+  client starts ALS.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

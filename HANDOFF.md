@@ -601,8 +601,20 @@ the cause candidate and the next experiment.
   listings alone (`kind 3`).
   `xnu/patches/0170-cepheus-slpi-als-backlight.patch` (SHA-256
   `7269921fe7aaf88b8043386c2fa3d0af39a1208866ca92c56f4f6013f1e8969e`, on
-  top of 0168+0169). Run it as `slpi24` with `fr169=1`. Do not add SSR
-  re-attach yet.
+  top of 0168+0169).
+- **0170 works: the DSP stays on and the sensor core advertises ALS
+  (slpi24, 2026-12-10).** Kernel `7a0475bf…`, cold boot, `fr169=1`. The root
+  `next2` was untouched again and the root listener stopped; no item 611 or
+  `irq150`. pd 2 opened `max_brightness`, read `2047\n` (5 bytes), hit EOF,
+  closed it, and parked in `next2` (ctx `0x662`, 177.936 s) — the normal idle
+  wait, not a stall. Step 11's SSC QMI query was answered by service `0x190`
+  in 1 ms and report 34 names `ambient_light`; the adsp board logged "THE
+  SENSOR DSP IS UP AND LINKED", node 9, 9 services at 174.838 s. No abort
+  through the end of the log at 229.271 s, ~59.6 s after the pd attach
+  (previous give-ups were 4.2 s after attach). The phone was then rebooted
+  to fastboot by hand, not by a crash. Next: confirm over a longer run; the
+  TCS3701 `brightness` file will only be read once a client enables ALS.
+  Do not add SSR re-attach yet.
 - **Also worth checking without a build.** Map sensor PDC output 25 to its
   source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
   17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.
