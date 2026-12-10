@@ -737,6 +737,14 @@ Of the ~81 original ios-sweet kernel patches:
   at ~369 s (330 s after attach). A userspace `com.apple.VoiceM` crash at
   367.47 s is unrelated. The run script had been killed at its 120 s shell
   timeout, so the probe/TWRP pull was done by hand. Next: test `fr169=2`.
+- 2026-12-10 slpi26 (`fr169=2`, warm boot from TWRP): the root `next2`
+  returned `ctx 0 result 0xffffffff` and re-armed without answering at
+  43.755 and 44.045 s; the listener stayed alive, no FTQ assertion. The
+  `irq150` text at step 10 is the old crash's SMEM item 424 last words.
+  The sensor core linked late (54.457 s, 14.5 s after the kernel began on
+  it), so step 11's query at 49.456 s timed out; no `ambient_light` report.
+  The phone was rebooted by hand at ~90 s. `fr169=2` is the candidate
+  permanent policy; query SSC after the link or retry in the ALS run.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

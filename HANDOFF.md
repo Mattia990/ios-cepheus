@@ -630,6 +630,17 @@ the cause candidate and the next experiment.
   pull was done by hand. Next: `fr169=2` keeps the root listener alive by
   re-arming untouched replies; adopt it permanently only if it also avoids
   the FTQ assertion.
+- **`fr169=2` keeps the root listener alive (slpi26, 2026-12-10).** Same
+  kernel, warm boot from TWRP (`adb reboot bootloader`), 600 s planned; you
+  rebooted by hand at ~90 s. At 43.755 s and 44.045 s the root `next2` came
+  back empty (`ctx 0 result 0xffffffff`) and re-armed without answering; the
+  listener stayed alive, with no FTQ assertion. The `EX:kernel:...irq150`
+  text printed at step 10 is the previous crash's stored SMEM item 424 last
+  words, not a new event. The sensor core linked late this boot (54.457 s,
+  14.5 s after the kernel began on it), so step 11's SSC query at 49.456 s
+  missed it and timed out after 5 s; no `ambient_light` report this run (the
+  link itself reported node 9, 9 services). Adopt `fr169=2` as the candidate
+  permanent policy; the ALS run must query after the link or retry.
 - **Also worth checking without a build.** Map sensor PDC output 25 to its
   source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
   17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.
