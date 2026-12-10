@@ -1,0 +1,73 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index 5e05203..0752a3a 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -5624,6 +5624,20 @@ ssc_measurement_parse(const uint8_t *data, uint32_t length)
+ 			}
+ 			n++;
+ 			b.p += 4;
++		} else if (field == 1 && wire == 2) {
++			/* (the TCS3701 sends the intensities packed: 0a 0c then three floats) */
++			const uint8_t *v;
++			uint32_t vn;
++
++			if (!ssc_pb_bytes(&b, wire, &v, &vn)) {
++				break;
++			}
++			for (uint32_t at = 0; at + 4 <= vn; at += 4) {
++				if (n == 0) {
++					first = ssc_pb_float(v + at);
++				}
++				n++;
++			}
+ 		} else if (field == 2 && wire == 0) {
+ 			uint64_t value;
+ 
+@@ -5639,8 +5653,11 @@ ssc_measurement_parse(const uint8_t *data, uint32_t length)
+ 		int milli = (int)(first * 1000.0f + (first < 0.0f ? -0.5f : 0.5f));
+ 
+ 		ssc_measurements++;
+-		printf("adsp: ssc: ambient light %d m-lux (accuracy %d), %u reports\n", milli, accuracy,
+-		    ssc_measurements);
++		printf("adsp: ssc: ambient light %d m-lux (accuracy %d), %u intensities, %u reports\n", milli,
++		    accuracy, n, ssc_measurements);
++	} else if (ssc_debug != 0) {
++		printf("adsp: ssc: light response has no intensity (%u bytes)\n", length);
++		ssc_log_protobuf(data, length);
+ 	}
+ }
+ 
+@@ -5720,6 +5737,14 @@ ssc_handle_body(uint64_t uid_low, uint64_t uid_high, const uint8_t *data, uint32
+ 		os_atomic_store(&ssc_enable_answered, 1, release);
+ 		return;
+ 	}
++	if (ssc_debug != 0) {
++		printf("adsp: ssc: body msg %u for %#llx %#llx, %u bytes%s\n", msg_id,
++		    (unsigned long long)uid_low, (unsigned long long)uid_high, msg_length,
++		    msg == NULL ? " (no msg)" : "");
++		if (msg != NULL) {
++			ssc_log_protobuf(msg, msg_length);
++		}
++	}
+ 	if (msg == NULL) {
+ 		return;
+ 	}
+@@ -5756,9 +5781,15 @@ ssc_handle_body(uint64_t uid_low, uint64_t uid_high, const uint8_t *data, uint32
+ 		ssc_measurement_parse(msg, msg_length);
+ 		return;
+ 	}
+-	if (msg_id == SSC_MSG_PROXIMITY && ssc_prox_low != 0 && uid_low == ssc_prox_low && uid_high == ssc_prox_high) {
+-		ssc_proximity_parse(msg, msg_length);
+-		return;
++	if (msg_id == SSC_MSG_PROXIMITY) {
++		if (ssc_prox_low == 0 && ssc_debug != 0) {
++			printf("adsp: ssc: proximity body for UID %#llx %#llx\n", (unsigned long long)uid_low,
++			    (unsigned long long)uid_high);
++		}
++		if (ssc_prox_low == 0 || (uid_low == ssc_prox_low && uid_high == ssc_prox_high)) {
++			ssc_proximity_parse(msg, msg_length);
++			return;
++		}
+ 	}
+ 	printf("adsp: ssc: message %u for %#llx %#llx (%u bytes), not one this knows\n", msg_id,
+ 	    (unsigned long long)uid_low, (unsigned long long)uid_high, msg_length);

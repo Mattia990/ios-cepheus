@@ -805,6 +805,33 @@ Of the ~81 original ios-sweet kernel patches:
   768 is not credited to the ALS. Host test (including that regression)
   and kernel `-fsyntax-only` pass. Patch SHA-256
   `0b3676a9dd5429acda11220c25e1f261012d4740f433a0d7704487454128b77e`.
+- 2026-12-10 slpi29 (0172, cold boot): the test never reached step 11.
+  SSC at 60.001 s; registry polls answered empty through 75.009 s. The
+  registry's FastRPC file calls were served on pd 0 (pid 1) at
+  56.295-56.305 s and then stopped; at 91.322 s the DSP wrote
+  `slave-kernel = 0x7` and item 424's
+  `err_qdi.c:964:E:sensor_process:0x1:TMR_CLNT_1:0x83:dog_virtualuser.c:240:USERPD DOG detects stalled initialization, triage with IMAGE OWNER`.
+  No `fr169=1` stop fired; step 11 gave up at 115.032 s; user rebooted by
+  hand. This is an intermittent sensor-PD init stall, below our code.
+- 2026-12-10 slpi29b (same 0172 kernel, warm boot from TWRP): registry UID
+  24.408, no `proximity` type in the 10 s discovery, ALS UID 34.415,
+  attributes `tcs3701, stream 1, rate 0.000 Hz, available 1, DRI 1`, 514
+  no answer 37.418, 15 re-arms 39.418-67.432, 0 parsed reports. Then 331
+  QMI 0x22 reports 101.332-175.982 while the user covered/uncovered the
+  top edge: 315 of 54 bytes, 10 of 49, 4 of 48, one each of 68/73/387.
+  The 54-byte shape is 20-byte UID + `12 20` + 5-byte msg_id 1025 +
+  9-byte timestamp + `1a 10` + a 16-byte light message `0a 0c` + three
+  packed floats + `10` accuracy, so the ALS is reporting; the parser only
+  accepted wire-5 floats and hit the silent `n == 0` path. User rebooted
+  by hand at ~181 s (no crash).
+- 0173 (on top of 0172): the light parser also accepts field 1 as packed
+  floats (wire 2) and takes the first intensity as lux; under
+  `cepheussensorsdebug=1` each response body's msg_id, UID, length and
+  bytes are logged, and a 769 body with no prox UID is parsed as proximity
+  under debug. Host test includes a 54-byte packed fixture
+  (1.0/2.0/3.0 -> 1000 m-lux, 3 intensities) and passes; kernel
+  `-fsyntax-only` exits 0. Patch SHA-256
+  `bbc3770410798a464e65399dbb173e70549124c6f7d2102922f15e637c05480d`.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

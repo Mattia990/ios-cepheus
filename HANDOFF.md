@@ -82,21 +82,25 @@ the cause candidate and the next experiment.
   every map/full/clear pass). No kernel flash is needed.
 
 **3. Auto-brightness and rotation (shared sensor prerequisite).**
-- **Newest state (2026-12-10, 0172 in the tree).** 0170 holds with `fr169=1`.
-  0171 was built and run: slpi27 (cold boot) polled the registry and got the
-  `ambient_light` UID, attributes (`tcs3701`, stream 1, rate 0.000 Hz,
-  available 1) and a QMI result 0 for the 514 enable, but no 768/1025 before
-  the manual reboot; slpi28 had the UID/attributes/enable at ~24.37 s and the
-  sensor PD read `panel0-backlight/brightness` 17 ms later, yet zero ALS
-  measurements arrived while the user covered the top edge. 0172 (in the
-  tree, not built) starts the `proximity` stream first (its config is
-  `is_dri=1`, the ALS's `is_dri=0`), decodes DRI attribute 13, logs every SSC
-  report under `cepheussensorsdebug=1`, and can re-arm the ALS (`10` + `514`)
-  every `cepheusalsrearm` ms. Next: the `xnu` workflow, then slpi29 with
-  `slpi=1 fr169=1 cepheuscharger=9 sweetusb=2 sweetmtl=2 battmgr=0
-  cepheusalsprox=1 cepheusalsrearm=2000 cepheussensorsdebug=1` and the
-  display-safe touch args. `fr169=2` is not the policy: slpi26's re-arm
-  fatal'd the DSP 17 ms later.
+- **Newest state (2026-12-10, 0173 in the tree).** 0170 holds with `fr169=1`.
+  0171 got the registry, attributes and enable but no measurement. 0172's
+  first run (slpi29) never reached step 11: the SLPI's root sensor process
+  stalled during init, its FastRPC registry calls stopped at 56.3 s, and at
+  91.322 s the DSP wrote `slave-kernel = 0x7` with `USERPD DOG detects
+  stalled initialization` (no `fr169=1` stop involved). slpi29b, the same
+  kernel, loaded the registry at 24.408 s, found no `proximity` type in the
+  10 s discovery, enabled the ALS alone (`tcs3701`, stream 1, rate 0.000 Hz,
+  available 1, DRI 1), ran all 15 re-arms, and then received 331 reports at
+  101-176 s while the user covered the top edge -- but logged 0 ALS/0 prox.
+  The 315 54-byte reports are a 20-byte UID + a 32-byte response with msg
+  1025 and a 16-byte packed light message (`0a 0c` + three floats +
+  accuracy), which the wire-5-only parser silently dropped. 0173 decodes
+  packed intensities and dumps each body under `cepheussensorsdebug=1`.
+  Next: the `xnu` workflow, then slpi30 with `slpi=1 fr169=1
+  cepheuscharger=9 sweetusb=2 sweetmtl=2 battmgr=0 cepheusalsprox=1
+  cepheusalsrearm=2000 cepheussensorsdebug=1` and the display-safe touch
+  args, covering the top edge after ~30 s. `fr169=2` is not the policy:
+  slpi26's re-arm fatal'd the DSP 17 ms later.
 - **Observation.** The kernel publishes the fake `AppleARMBacklight` and drives the panel
   DCS `0x51`; the panel brightness path exists. There is **no** ambient-light or
   accelerometer driver in the tree. The live DTB exposes no AP-side ALS/accelerometer
@@ -692,7 +696,23 @@ the cause candidate and the next experiment.
   768 config response *or* a 1025 measurement; the light handler accepts
   only 1025 with intensity ≥ 0, so the empty body and the parser are not
   the defect.
-- **0172 tests the DRI hypothesis (in the tree, not built).**
+- **slpi29/slpi29b (0172 boots, 2026-12-10).** slpi29 stalled before step
+  11: SSC at 60.001 s, registry polls answered empty through 75.009 s, the
+  registry's FastRPC calls (pd 0, pid 1, five calls) stopped at 56.305 s,
+  and at 91.322 s the DSP wrote `slave-kernel = 0x7` with item 424's
+  `...dog_virtualuser.c:240:USERPD DOG detects stalled initialization,
+  triage with IMAGE OWNER`; `fr169=1` never fired and the failure is below
+  our code. slpi29b (same kernel, warm boot from TWRP) was normal: registry
+  at 24.408 s, `proximity` absent for 10 s (ALS alone at 34.415 s),
+  attributes `tcs3701, stream 1, rate 0.000 Hz, available 1, DRI 1`, 514 no
+  answer at 37.418 s, 15 re-arms through 67.432 s, 0 parsed reports; 331 QMI
+  0x22 reports arrived 101.332-175.982 s while the user covered the top edge
+  (315 54-byte, 10 49-byte, 4 48-byte, one each 68/73/387). The 54-byte
+  shape is exactly the 20-byte UID + `12 20` + 5-byte msg_id 1025 + 9-byte
+  timestamp + `1a 10` + packed `0a 0c` floats + `10` accuracy; the old
+  parser took only wire-5 floats, so every light report hit the silent
+  `n == 0` path. The user rebooted by hand at ~181 s (no crash).
+- **0172 tests the DRI hypothesis (built and run as slpi29/slpi29b).**
   `xnu/patches/0172-cepheus-slpi-ssc-prox-dri.patch` (SHA-256
   `0b3676a9…`) discovers the `proximity` UID, enables its 514 stream first
   (`tcs3701.prox.config` has `is_dri=1, hw_id=1`; `tcs3701.als.config` has
@@ -702,7 +722,20 @@ the cause candidate and the next experiment.
   `cepheussensorsdebug=1` logs every SSC report's QMI ordinal and protobuf
   length. The proximity/ALS parsers pass the host test (including the
   prox-768-before-ALS regression) and the file passes the kernel
-  `-fsyntax-only` check. Next boot is slpi29.
+  `-fsyntax-only` check. Kernel SHA-256
+  `a85fb4a82e524b0350bb56d9653ab284f16cf90f8dd392cb86e57b36789897dc`
+  (built by the `xnu` workflow); prox discovery failed in slpi29b, but the
+  ALS stream itself advertises DRI 1 and reported.
+- **0173 decodes the packed light response (in the tree, not built).**
+  `xnu/patches/0173-cepheus-slpi-ssc-als-packed.patch` (SHA-256
+  `bbc3770410798a464e65399dbb173e70549124c6f7d2102922f15e637c05480d`)
+  accepts field 1 as packed floats (wire 2) as well as unpacked (wire 5),
+  takes the first intensity as lux, and under `cepheussensorsdebug=1` logs
+  each response body's msg_id/UID/length and bytes; a 769 body with no
+  discovered prox UID is parsed as proximity under debug. The host test
+  includes a 54-byte packed fixture (1.0/2.0/3.0 -> 1000 m-lux, 3
+  intensities) and passes; the file passes kernel `-fsyntax-only`. Next
+  boot is slpi30.
 - **Also worth checking without a build.** Map sensor PDC output 25 to its
   source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
   17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.
