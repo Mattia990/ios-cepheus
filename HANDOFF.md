@@ -82,6 +82,39 @@ the cause candidate and the next experiment.
   every map/full/clear pass). No kernel flash is needed.
 
 **3. Auto-brightness and rotation (shared sensor prerequisite).**
+- **Newest state (2026-12-11, 0177 in the tree).** 0177 adds the third HID
+  service rotation needs. slpi35's respring log proved the blocker:
+  SpringBoard's CoreMotion `CLIoHidInterface` reports `Service for device with
+  usage pair {32, 138} is not ready` (twice) and then `Could not set all
+  properties... Giving up`; `{32, 138}` is `{0x20, 0x8a}`, Sensor page
+  DeviceOrientation. The AOP binary (`work/kcache/aop.bin`, descriptor at
+  `0x7b919`) defines that collection as report ID 2, a one-byte array field
+  over AppleVendorMotion usages `0x64..0x6a`, plus a 64-bit timestamp;
+  `IOHIDEventDriver` forwards the selected usage in
+  `kIOHIDEventFieldOrientationDeviceOrientationUsage` on an orientation event.
+  `SweetHIDOrientation` publishes `0x20/0x8a` and classifies the
+  accelerometer's IOFixed g vector: face up `z<=-0.75`, face down `z>=0.75`,
+  portrait `y<=-0.75`, portrait upside down `y>=0.75`, landscape left (home
+  button right) `x>=0.75`, landscape right `x<=-0.75`, else ambiguous `0x64`.
+  Six consecutive samples (~230 ms at 26 Hz) must agree; it dispatches an
+  orientation event only on change and `copyEvent` returns the cached usage.
+  The personality is in `KernelConfigTables.cpp`. The local incremental build
+  of the CI buildtree compiles `SweetHID.cpp` (the `SweetHIDOrientation`
+  symbols are in the object) but cannot link: `ld: library 'firehose_kernel'
+  not found`; that archive is built by blacktop's `build.sh` with
+  `xcodebuild`, which this machine does not have. The kernel therefore comes
+  from the `xnu` workflow. Patch SHA-256
+  `5fc2cb26b5e3b2249a86c07ad0902f7168754c54eac94d7852425d6794abfb0d`.
+  Next: slpi36 with `slpi=1 cepheuscharger=9 sweetusb=2
+  cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2 battmgr=0 fr169=1
+  cepheusalsprox=0 cepheusalsrearm=0 cepheusaccel=1 cepheussensorsdebug=1`:
+  `hidwatch` must list a third service (`page=0x20 usage=0x8a`) and print
+  ORIENT events when the phone is tilted, then a respring with `oslog -l -t 30
+  SpringBoard` must show no `{32, 138}` not-ready message and the UI must
+  rotate. Auto-brightness is still to verify end to end (cover/uncover the
+  ALS and watch backlight/CoreBrightness); `mgquery-ent` reports
+  `AutoBrightnessAvailable=1` and `BrightnessLevelControlAvailable=1` but
+  `AmbientLightSensorExists=0`.
 - **Newest state (2026-12-11, 0176 in the tree).** 0176 publishes both
   sensors to userspace as HID services in `SweetHID.cpp`:
   `SweetHIDAmbientLight` at vendor page `0xff00` usage `0x4` (the pair

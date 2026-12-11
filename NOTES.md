@@ -911,6 +911,27 @@ Of the ~81 original ios-sweet kernel patches:
   battmgr=0 fr169=1 cepheusalsprox=0 cepheusalsrearm=0 cepheusaccel=1
   cepheussensorsdebug=1`, tilting and covering the phone to check rotation
   and auto-brightness.
+- 0177 (on top of 0176): adds `SweetHIDOrientation`, primary
+  `kHIDPage_Sensor/kHIDUsage_Snsr_Orientation_DeviceOrientation` = `0x20/0x8a`,
+  the pair SpringBoard's CoreMotion `CMDeviceOrientationManager`
+  (`CLIoHidInterface`) and locationd both wait for ("Service for device with
+  usage pair {32, 138} is not ready"). The phone's AOP owns that collection;
+  this service derives it in the kernel from the accelerometer's IOFixed g
+  vector: face up `z<=-0.75`, face down `z>=0.75`, portrait `y<=-0.75`,
+  portrait upside down `y>=0.75`, landscape left (home button right)
+  `x>=0.75`, landscape right `x<=-0.75`, else ambiguous `0x64`. Six
+  consecutive samples (~230 ms at 26 Hz) must agree, and an event is
+  dispatched only on change, as the AOP does: `orientationEvent` with
+  `kIOHIDOrientationTypeCMUsage` and the orientation usage in
+  `kIOHIDEventFieldOrientationDeviceOrientationUsage`. `copyEvent` returns
+  the cached usage, so a client that queries gets the current orientation.
+  The `SweetHIDOrientation` personality is in `KernelConfigTables.cpp`.
+  Patch SHA-256
+  `5fc2cb26b5e3b2249a86c07ad0902f7168754c54eac94d7852425d6794abfb0d`.
+  Not yet run: needs the `xnu` workflow kernel, then slpi36. Local
+  incremental builds of the CI buildtree compile `SweetHID.cpp` but cannot
+  link (`ld: library 'firehose_kernel' not found`; that archive is built by
+  blacktop's `build.sh` with `xcodebuild`, absent here).
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

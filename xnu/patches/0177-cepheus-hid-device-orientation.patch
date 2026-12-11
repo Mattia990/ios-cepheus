@@ -1,0 +1,225 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 20f36f13c..d094b21c7 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -7,15 +7,18 @@
+  * compiled here from IOHIDFamily-1915.140.3, the version the iOS 16.7
+  * userland ships) and reads serialized IOHIDEvents from the user client's
+  * shared queue. This file has the minimal IOHIDEventService base class and
+- * four services:
++ * five services:
+  *
+  *   SweetHIDButtons      consumer-control keys (power, volume, home)
+  *   SweetHIDTouch        the built-in touch screen (digitizer collections)
+- *   SweetHIDAccelerometer the SLPI's LSM6DS3-C (auto-rotate)
++ *   SweetHIDAccelerometer the SLPI's LSM6DS3-C
+  *   SweetHIDAmbientLight the TCS3701's ALS (auto-brightness)
++ *   SweetHIDOrientation  the AOP's DeviceOrientation collection (auto-rotate)
+  *
+  * Hardware drivers feed them through the C entry points sweet_hid_key(),
+  * sweet_hid_touch(), sweet_hid_accelerometer() and sweet_hid_ambient_light().
++ * The orientation service turns the accelerometer's gravity vector into the
++ * AOP's DeviceOrientation reports.
+  * Boot-arg sweethidtest=N (seconds) presses Home every N seconds, to test the
+  * event path without input hardware.
+  */
+@@ -387,8 +390,9 @@ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+ 
+ /*
+  * Accelerometer: the SLPI's LSM6DS3-C, as Apple's accelerometer HID service
+- * (vendor page 0xff00, usage 0x3), which backboardd's BKOrientationManager
+- * watches for rotation. The SSC sends Android-style proper acceleration in
++ * (vendor page 0xff00, usage 0x3), which BKSAccelerometer clients (apps) and
++ * the orientation service below watch. The SSC sends Android-style proper
++ * acceleration in
+  * mm/s^2 (face up z ~ +9806); Apple's convention is the gravity vector in g
+  * (face up z ~ -1), so the default map negates every axis and divides by
+  * 9.80665 m/s^2.
+@@ -436,10 +440,53 @@ private:
+ };
+ OSDefineMetaClassAndStructors(SweetHIDAmbientLight, IOHIDEventService);
+ 
++/*
++ * Device orientation: the AOP's separate Sensor-page collection, usage page
++ * 0x20 (Sensor) usage 0x8a (DeviceOrientation). CoreMotion's
++ * CMDeviceOrientationManager (SpringBoard's rotation source) and locationd's
++ * CLIoHidInterface both match that pair; ours is the only service they look
++ * for and never find. Real hardware computes it in the AOP, whose report
++ * descriptor carries a one-byte array field over the AppleVendorMotion
++ * DeviceOrientationType usages 0x64..0x6a; IOHIDEventDriver forwards the
++ * selected usage in kIOHIDEventFieldOrientationDeviceOrientationUsage on an
++ * orientation event. We classify the accelerometer's gravity vector the same
++ * way and emit an event on each change.
++ */
++enum {
++	kSweetOrientAmbiguous          = 0x64,
++	kSweetOrientPortrait           = 0x65,
++	kSweetOrientPortraitUpsideDown = 0x66,
++	kSweetOrientLandscapeLeft      = 0x67,
++	kSweetOrientLandscapeRight     = 0x68,
++	kSweetOrientFaceUp             = 0x69,
++	kSweetOrientFaceDown           = 0x6a,
++};
++
++class SweetHIDOrientation : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDOrientation);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0,
++	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
++	void report(IOFixed x, IOFixed y, IOFixed z, int accuracy);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Sensor; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Snsr_Orientation_DeviceOrientation; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 5; }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 100000; }
++private:
++	void update(UInt32 usage);
++	UInt32 fUsage;		/* 0 until the first accepted orientation */
++	UInt32 fPending;
++	UInt32 fPendingCount;
++};
++OSDefineMetaClassAndStructors(SweetHIDOrientation, IOHIDEventService);
++
+ static SweetHIDButtons *gSweetButtons;
+ static SweetHIDTouch *gSweetTouch;
+ static SweetHIDAccelerometer *gSweetAccel;
+ static SweetHIDAmbientLight *gSweetALS;
++static SweetHIDOrientation *gSweetOrient;
+ 
+ bool
+ SweetHIDButtons::start(IOService *provider)
+@@ -663,7 +710,7 @@ SweetHIDAccelerometer::start(IOService *provider)
+ }
+ 
+ void
+-SweetHIDAccelerometer::report(int x_mm_s2, int y_mm_s2, int z_mm_s2, int accuracy __unused)
++SweetHIDAccelerometer::report(int x_mm_s2, int y_mm_s2, int z_mm_s2, int accuracy)
+ {
+ 	float in[3] = { x_mm_s2 / 1000.0f, y_mm_s2 / 1000.0f, z_mm_s2 / 1000.0f };
+ 	IOFixed axis[3];
+@@ -676,6 +723,9 @@ SweetHIDAccelerometer::report(int x_mm_s2, int y_mm_s2, int z_mm_s2, int accurac
+ 		}
+ 		axis[i] = (IOFixed)(g * 65536.0f);
+ 	}
++	if (gSweetOrient) {
++		gSweetOrient->report(axis[0], axis[1], axis[2], accuracy);
++	}
+ 	IOHIDEvent *event = IOHIDEvent::accelerometerEvent(mach_absolute_time(), axis[0], axis[1], axis[2],
+ 	    kIOHIDMotionTypeNormal, 0, ++fSequence);
+ 	if (event) {
+@@ -713,6 +763,98 @@ SweetHIDAmbientLight::report(int milli_lux, int accuracy __unused)
+ 	}
+ }
+ 
++bool
++SweetHIDOrientation::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	fUsage = 0;
++	fPending = kSweetOrientAmbiguous;
++	fPendingCount = 0;
++	gSweetOrient = this;
++	registerService();
++	IOLog("SWEET HID: device orientation registered\n");
++	return true;
++}
++
++/*
++ * Gravity cones: face up/down need |z| >= 0.75, portrait needs |y|, landscape
++ * needs |x|; anything in between is ambiguous. Six consecutive reports
++ * (~230 ms at 26 Hz) have to agree, which keeps handshake and typing jitter
++ * from flipping the UI. Touch sample signs are the Apple axes: face up z=-1,
++ * portrait y=-1, landscape-left (home button right) x=+1.
++ */
++void
++SweetHIDOrientation::report(IOFixed x, IOFixed y, IOFixed z, int accuracy)
++{
++	UInt32 candidate;
++	float fx, fy, fz;
++
++	if (accuracy == 0) {
++		return;
++	}
++	fx = x / 65536.0f;
++	fy = y / 65536.0f;
++	fz = z / 65536.0f;
++	if (fz <= -0.75f) {
++		candidate = kSweetOrientFaceUp;
++	} else if (fz >= 0.75f) {
++		candidate = kSweetOrientFaceDown;
++	} else if (fy <= -0.75f) {
++		candidate = kSweetOrientPortrait;
++	} else if (fy >= 0.75f) {
++		candidate = kSweetOrientPortraitUpsideDown;
++	} else if (fx >= 0.75f) {
++		candidate = kSweetOrientLandscapeLeft;
++	} else if (fx <= -0.75f) {
++		candidate = kSweetOrientLandscapeRight;
++	} else {
++		candidate = kSweetOrientAmbiguous;
++	}
++
++	if (candidate != fPending) {
++		fPending = candidate;
++		fPendingCount = 0;
++	}
++	if (++fPendingCount < 6) {
++		return;
++	}
++	if (candidate != fUsage) {
++		update(candidate);
++	}
++}
++
++void
++SweetHIDOrientation::update(UInt32 usage)
++{
++	IOHIDEvent *event;
++
++	fUsage = usage;
++	IOLog("SWEET HID: device orientation 0x%x\n", (unsigned)usage);
++	event = IOHIDEvent::orientationEvent(mach_absolute_time(), kIOHIDOrientationTypeCMUsage);
++	if (event) {
++		event->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage, usage);
++		dispatchEvent(event);
++		event->release();
++	}
++}
++
++IOHIDEvent *
++SweetHIDOrientation::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options)
++{
++	IOHIDEvent *event;
++
++	if (type != kIOHIDEventTypeOrientation || fUsage == 0) {
++		return NULL;
++	}
++	event = IOHIDEvent::orientationEvent(mach_absolute_time(), kIOHIDOrientationTypeCMUsage, options);
++	if (event) {
++		event->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage, fUsage);
++	}
++	return event;
++}
++
+ /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
+ extern "C" void
+ sweet_hid_key(int key, int down)
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index 7dd954365..b7144d31e 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -88,6 +88,11 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = SweetHIDAmbientLight;"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetHIDOrientation;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDOrientation;"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
