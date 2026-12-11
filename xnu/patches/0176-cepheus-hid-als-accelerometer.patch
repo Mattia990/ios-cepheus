@@ -1,0 +1,253 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index 83f76727d..929d60c89 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -5606,6 +5606,10 @@ ssc_attr_parse(const uint8_t *data, uint32_t length)
+ 	}
+ }
+ 
++/* Userspace HID: the ALS and accelerometer services of iokit/Kernel/arm/hid/SweetHID.cpp. */
++extern void sweet_hid_ambient_light(int milli_lux, int accuracy);
++extern void sweet_hid_accelerometer(int x_mm_s2, int y_mm_s2, int z_mm_s2, int accuracy);
++
+ /* SscLightResponse: repeated float intensity, accuracy. */
+ static void
+ ssc_measurement_parse(const uint8_t *data, uint32_t length)
+@@ -5655,6 +5659,7 @@ ssc_measurement_parse(const uint8_t *data, uint32_t length)
+ 	if (n > 0) {
+ 		int milli = (int)(first * 1000.0f + (first < 0.0f ? -0.5f : 0.5f));
+ 
++		sweet_hid_ambient_light(milli, accuracy);
+ 		ssc_measurements++;
+ 		printf("adsp: ssc: ambient light %d m-lux (accuracy %d), %u intensities, %u reports\n", milli,
+ 		    accuracy, n, ssc_measurements);
+@@ -5716,8 +5721,12 @@ ssc_accelerometer_parse(const uint8_t *data, uint32_t length)
+ 		int z = (int)(axis[2] * 1000.0f + (axis[2] < 0.0f ? -0.5f : 0.5f));
+ 
+ 		ssc_accel_reports++;
+-		printf("adsp: ssc: accelerometer %d/%d/%d mm/s2 (accuracy %d), %u reports\n", x, y, z,
+-		    accuracy, ssc_accel_reports);
++		sweet_hid_accelerometer(x, y, z, accuracy);
++		/* 26 Hz is too much for the serial console: once a second unless debugging. */
++		if (ssc_debug != 0 || ssc_accel_reports <= 3 || ssc_accel_reports % 26 == 0) {
++			printf("adsp: ssc: accelerometer %d/%d/%d mm/s2 (accuracy %d), %u reports\n", x, y, z,
++			    accuracy, ssc_accel_reports);
++		}
+ 	} else if (ssc_debug != 0) {
+ 		printf("adsp: ssc: accelerometer response has %u axes (%u bytes)\n", n, length);
+ 		ssc_log_protobuf(data, length);
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 96d1ad53f..20f36f13c 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -7,14 +7,17 @@
+  * compiled here from IOHIDFamily-1915.140.3, the version the iOS 16.7
+  * userland ships) and reads serialized IOHIDEvents from the user client's
+  * shared queue. This file has the minimal IOHIDEventService base class and
+- * two services:
++ * four services:
+  *
+- *   SweetHIDButtons  consumer-control keys (power, volume, home)
+- *   SweetHIDTouch    the built-in touch screen (digitizer collections)
++ *   SweetHIDButtons      consumer-control keys (power, volume, home)
++ *   SweetHIDTouch        the built-in touch screen (digitizer collections)
++ *   SweetHIDAccelerometer the SLPI's LSM6DS3-C (auto-rotate)
++ *   SweetHIDAmbientLight the TCS3701's ALS (auto-brightness)
+  *
+- * Hardware drivers feed them through the C entry points sweet_hid_key()
+- * and sweet_hid_touch(). Boot-arg sweethidtest=N (seconds) presses Home
+- * every N seconds, to test the event path without input hardware.
++ * Hardware drivers feed them through the C entry points sweet_hid_key(),
++ * sweet_hid_touch(), sweet_hid_accelerometer() and sweet_hid_ambient_light().
++ * Boot-arg sweethidtest=N (seconds) presses Home every N seconds, to test the
++ * event path without input hardware.
+  */
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>
+@@ -382,8 +385,61 @@ private:
+ };
+ OSDefineMetaClassAndStructors(SweetHIDTouch, IOHIDEventService);
+ 
++/*
++ * Accelerometer: the SLPI's LSM6DS3-C, as Apple's accelerometer HID service
++ * (vendor page 0xff00, usage 0x3), which backboardd's BKOrientationManager
++ * watches for rotation. The SSC sends Android-style proper acceleration in
++ * mm/s^2 (face up z ~ +9806); Apple's convention is the gravity vector in g
++ * (face up z ~ -1), so the default map negates every axis and divides by
++ * 9.80665 m/s^2.
++ *
++ * Boot arg cepheusaccelmap=NNN: one nibble per output axis (x, y, z, least
++ * significant first); bits 0-1 pick the input axis (0=x, 1=y, 2=z), bit 2
++ * negates it. Default 0x654 = -x, -y, -z; 0x210 is the raw Android mapping.
++ */
++class SweetHIDAccelerometer : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDAccelerometer);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void report(int x_mm_s2, int y_mm_s2, int z_mm_s2, int accuracy);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff00; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 0x3; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 3; }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 38461; }
++private:
++	unsigned fMap[3];
++	bool fNeg[3];
++	UInt32 fSequence;
++};
++OSDefineMetaClassAndStructors(SweetHIDAccelerometer, IOHIDEventService);
++
++/*
++ * Ambient light: the TCS3701's ALS, as Apple's light-sensor HID service
++ * (vendor page 0xff00, usage 0x4). That is the pair CoreBrightness's BLControl
++ * matches (newDevicePariMatchingDictionaryWithPage:andUsage:), the same pair
++ * the AppleSPUCT836 provider personality uses on real hardware. The event's
++ * level is integer lux, which CBALSEvent reads back.
++ */
++class SweetHIDAmbientLight : public IOHIDEventService {
++	OSDeclareDefaultStructors(SweetHIDAmbientLight);
++public:
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void report(int milli_lux, int accuracy);
++protected:
++	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return 0xff00; }
++	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 0x4; }
++	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 4; }
++	virtual UInt32 getReportInterval() APPLE_KEXT_OVERRIDE { return 100000; }
++private:
++	bool fSeen;
++};
++OSDefineMetaClassAndStructors(SweetHIDAmbientLight, IOHIDEventService);
++
+ static SweetHIDButtons *gSweetButtons;
+ static SweetHIDTouch *gSweetTouch;
++static SweetHIDAccelerometer *gSweetAccel;
++static SweetHIDAmbientLight *gSweetALS;
+ 
+ bool
+ SweetHIDButtons::start(IOService *provider)
+@@ -580,6 +636,83 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 	collection->release();
+ }
+ 
++bool
++SweetHIDAccelerometer::start(IOService *provider)
++{
++	uint32_t map = 0x654;
++
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	PE_parse_boot_argn("cepheusaccelmap", &map, sizeof(map));
++	if (map == 0) {
++		map = 0x654;
++	}
++	for (unsigned i = 0; i < 3; i++) {
++		uint32_t nibble = (map >> (4 * i)) & 0xf;
++		uint32_t source = nibble & 0x3;
++
++		fMap[i] = source < 3 ? source : i;
++		fNeg[i] = (nibble & 0x4) != 0;
++	}
++	fSequence = 0;
++	gSweetAccel = this;
++	registerService();
++	IOLog("SWEET HID: accelerometer registered (map %#x)\n", (unsigned)map);
++	return true;
++}
++
++void
++SweetHIDAccelerometer::report(int x_mm_s2, int y_mm_s2, int z_mm_s2, int accuracy __unused)
++{
++	float in[3] = { x_mm_s2 / 1000.0f, y_mm_s2 / 1000.0f, z_mm_s2 / 1000.0f };
++	IOFixed axis[3];
++
++	for (unsigned i = 0; i < 3; i++) {
++		float g = in[fMap[i]] / 9.80665f;
++
++		if (fNeg[i]) {
++			g = -g;
++		}
++		axis[i] = (IOFixed)(g * 65536.0f);
++	}
++	IOHIDEvent *event = IOHIDEvent::accelerometerEvent(mach_absolute_time(), axis[0], axis[1], axis[2],
++	    kIOHIDMotionTypeNormal, 0, ++fSequence);
++	if (event) {
++		dispatchEvent(event);
++		event->release();
++	}
++}
++
++bool
++SweetHIDAmbientLight::start(IOService *provider)
++{
++	if (!IOHIDEventService::start(provider)) {
++		return false;
++	}
++	fSeen = false;
++	gSweetALS = this;
++	registerService();
++	IOLog("SWEET HID: ambient light registered\n");
++	return true;
++}
++
++void
++SweetHIDAmbientLight::report(int milli_lux, int accuracy __unused)
++{
++	UInt32 lux = milli_lux <= 0 ? 0 : (UInt32)((milli_lux + 500) / 1000);
++
++	IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), lux, 0, 0, 0, 0);
++	if (event) {
++		dispatchEvent(event);
++		event->release();
++	}
++	if (!fSeen) {
++		fSeen = true;
++		IOLog("SWEET HID: ambient light first event %u lux\n", (unsigned)lux);
++	}
++}
++
+ /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */
+ extern "C" void
+ sweet_hid_key(int key, int down)
+@@ -601,3 +734,19 @@ sweet_hid_touch(int finger, int down, int x, int y)
+ 		gSweetTouch->touch(finger, down != 0, x, y);
+ 	}
+ }
++
++extern "C" void
++sweet_hid_accelerometer(int x_mm_s2, int y_mm_s2, int z_mm_s2, int accuracy)
++{
++	if (gSweetAccel) {
++		gSweetAccel->report(x_mm_s2, y_mm_s2, z_mm_s2, accuracy);
++	}
++}
++
++extern "C" void
++sweet_hid_ambient_light(int milli_lux, int accuracy)
++{
++	if (gSweetALS) {
++		gSweetALS->report(milli_lux, accuracy);
++	}
++}
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+index d5e16fe25..7dd954365 100644
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -78,6 +78,16 @@ const char * gIOKernelConfigTables =
+     "     'IOMatchCategory' = SweetHIDTouch;"
+     "   },"
+     "   {"
++    "     'IOClass'         = SweetHIDAccelerometer;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDAccelerometer;"
++    "   },"
++    "   {"
++    "     'IOClass'         = SweetHIDAmbientLight;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = SweetHIDAmbientLight;"
++    "   },"
++    "   {"
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"

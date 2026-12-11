@@ -1,6 +1,6 @@
 # Handoff: iOS on Xiaomi Mi 9 (cepheus)
 
-Last updated **2026-12-10** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
+Last updated **2026-12-11** (newest work first under "Start here"). Read this first, then [NOTES.md](NOTES.md)
 (hardware facts, test loop, bootloader rules).
 
 ## Start here (next session)
@@ -82,6 +82,24 @@ the cause candidate and the next experiment.
   every map/full/clear pass). No kernel flash is needed.
 
 **3. Auto-brightness and rotation (shared sensor prerequisite).**
+- **Newest state (2026-12-11, 0176 in the tree).** 0176 publishes both
+  sensors to userspace as HID services in `SweetHID.cpp`:
+  `SweetHIDAmbientLight` at vendor page `0xff00` usage `0x4` (the pair
+  CoreBrightness's `-[BLControl startHIDSystemClient]` matches; the event's
+  level is lux) and `SweetHIDAccelerometer` at `0xff00` usage `0x3` (the pair
+  backboardd's `BKOrientationManager` matches; IOFixed g, with the default
+  `cepheusaccelmap=0x654` negating every Android axis and
+  `cepheusaccelmap=0x210` the raw mapping). The SSC parsers call
+  `sweet_hid_ambient_light()`/`sweet_hid_accelerometer()`; the accelerometer's
+  console line is throttled to once a second unless `cepheussensorsdebug=1`.
+  Both personalities are in `KernelConfigTables.cpp`. The host test prints
+  `ALL TESTS PASSED`; `SweetHID.cpp` and `KernelConfigTables.cpp` pass the
+  SWEET `clang++ -fsyntax-only` flags, and `hakios.adsp.c` compiles. Not yet
+  run: slpi33 with `slpi=1 cepheuscharger=9 sweetusb=2 cepheustouchpanelpor=0
+  cepheustouchpanel=0 sweetmtl=2 battmgr=0 fr169=1 cepheusalsprox=0
+  cepheusalsrearm=0 cepheusaccel=1 cepheussensorsdebug=1`, then tilt and
+  cover the phone to check rotation and auto-brightness. Patch SHA-256
+  `a1b065c92bb1ecaa05be98a31ccb5ee041c86263360eeef8065c28b0367126e9`.
 - **Newest state (2026-12-10, 0173 in the tree).** 0170 holds with `fr169=1`.
   0171 got the registry, attributes and enable but no measurement. 0172's
   first run (slpi29) never reached step 11: the SLPI's root sensor process
@@ -125,12 +143,13 @@ the cause candidate and the next experiment.
   accelerometer driver in the tree, and the live DTB exposes no AP-side
   ALS/accelerometer nodes: the sensors hang off the SLPI, so the client lives in
   `hakios.adsp.c` (patches 0170-0174; see below).
-- **Consequence.** iOS still has no lux input for auto-brightness: the SSC ALS
-  now delivers real measurements inside the kernel (slpi30), but nothing
-  publishes them to userspace yet, and corebrightnessd/backboardd have no
-  HID/IOKit events to consume. Auto-rotate is still absent (no accelerometer
-  stream or events). The UI can still change brightness through
-  CoreBrightness/manual slider.
+- **Consequence (before 0176).** iOS had no lux input for auto-brightness: the
+  SSC ALS delivered real measurements inside the kernel (slpi30), but nothing
+  published them to userspace, and corebrightnessd/backboardd had no
+  HID/IOKit events to consume. Auto-rotate was absent too (no accelerometer
+  events). 0176 now publishes both; slpi33 checks whether
+  CoreBrightness/backboardd consume them. The UI can still change brightness
+  through CoreBrightness/manual slider.
 - **Current state (2026-12-10, slpi22).** Patch 0167 takes the sensor PD through its
   registry reads: both FastRPC listener sessions attach, the file server answers the
   ADUX1050 and AK0991x config reads, and the DSP then dies in `irq150` — the handler

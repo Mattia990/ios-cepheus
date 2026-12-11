@@ -890,6 +890,27 @@ Of the ~81 original ios-sweet kernel patches:
   -17.631..27.211 mm/s2), settling back to z~9800. The ALS sent 138
   reports in parallel. The run was ended with `tools/cepheus-cmd.py
   reboot`; back in fastboot, no crash.
+- 0176 (on top of 0175): publishes the proven SSC sensors to userspace as
+  two `IOHIDEventService`s. `SweetHIDAmbientLight` (primary `0xff00/0x4`, the
+  pair CoreBrightness's `-[BLControl startHIDSystemClient]` matches) sends
+  `ambientLightSensorEvent` with the level in lux; `SweetHIDAccelerometer`
+  (`0xff00/0x3`, backboardd's `BKOrientationManager` pair) sends
+  `accelerometerEvent` in IOFixed g, converting the SSC's Android-style
+  mm/s2 with `/9806.65` and, by default, negating all three axes
+  (`cepheusaccelmap=0x654`; `0x210` is the raw mapping, one nibble per
+  output axis: low 2 bits pick the input axis, bit 2 negates). The parsers
+  call `sweet_hid_ambient_light()`/`sweet_hid_accelerometer()`, and the
+  accelerometer's console line is throttled to once a second unless
+  `cepheussensorsdebug=1`. Both personalities are in
+  `KernelConfigTables.cpp`. The host test prints `ALL TESTS PASSED`;
+  `SweetHID.cpp` and `KernelConfigTables.cpp` pass the SWEET
+  `clang++ -fsyntax-only` flags, and `hakios.adsp.c` compiles. Patch
+  SHA-256 `a1b065c92bb1ecaa05be98a31ccb5ee041c86263360eeef8065c28b0367126e9`.
+  Next: the `xnu` workflow, then slpi33 with `slpi=1 cepheuscharger=9
+  sweetusb=2 cepheustouchpanelpor=0 cepheustouchpanel=0 sweetmtl=2
+  battmgr=0 fr169=1 cepheusalsprox=0 cepheusalsrearm=0 cepheusaccel=1
+  cepheussensorsdebug=1`, tilting and covering the phone to check rotation
+  and auto-brightness.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the
