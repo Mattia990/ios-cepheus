@@ -928,10 +928,23 @@ Of the ~81 original ios-sweet kernel patches:
   The `SweetHIDOrientation` personality is in `KernelConfigTables.cpp`.
   Patch SHA-256
   `5fc2cb26b5e3b2249a86c07ad0902f7168754c54eac94d7852425d6794abfb0d`.
-  Not yet run: needs the `xnu` workflow kernel, then slpi36. Local
-  incremental builds of the CI buildtree compile `SweetHID.cpp` but cannot
-  link (`ld: library 'firehose_kernel' not found`; that archive is built by
-  blacktop's `build.sh` with `xcodebuild`, absent here).
+  Ran as slpi36/37: the service matched and the classifier emitted the
+  expected changes (`0x69`, `0x64`, `0x65`, `0x68`, ...), but CoreMotion
+  rejected every event as stale (`Skipping stale orientation (N @ 0)`);
+  0178 adds the missing sensor-time child. Local incremental builds of the
+  CI buildtree compile `SweetHID.cpp` but cannot link (`ld: library
+  'firehose_kernel' not found`; that archive is built by blacktop's
+  `build.sh` with `xcodebuild`, absent here).
+- 0178 (on top of 0177): appends the sensor-time child event that
+  CoreLocation's `sensorTimeFromHidChildEvent()` and locationd's
+  `CLOrientationNotifier` require: a `kIOHIDEventTypeVendorDefined` child
+  with usage page `0xff15` (`kHIDPage_AppleVendorSensor`), usage 2
+  (`kHIDUsage_AppleVendorSensor_TimeSyncTimestamp`), and 8 bytes of mach
+  absolute time. Without it the helper returned 0, so every orientation
+  sample was rejected as stale (`0 >= 0`); the parent event's timestamp was
+  never the problem. Both `update()` and `copyEvent()` build the child from
+  the same `mach_absolute_time()` used for the parent. Patch SHA-256
+  `b16c12d04917be2e71401ee4d9514c0a7f57416eb366e5e67d36bddc7a3082d4`.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

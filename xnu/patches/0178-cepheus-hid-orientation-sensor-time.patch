@@ -1,0 +1,84 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index d094b21..4ce763b 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -462,6 +462,17 @@ enum {
+ 	kSweetOrientFaceDown           = 0x6a,
+ };
+ 
++/*
++ * CoreLocation's CLOrientationNotifier takes the sample time from a
++ * vendor-defined child event (AppleVendorSensor, TimeSyncTimestamp) and drops
++ * an orientation whose child is missing or older than the last one. Real
++ * sensor drivers carry the sensor timestamp this way.
++ */
++enum {
++	kSweetSensorTimePage  = 0xff15,	/* kHIDPage_AppleVendorSensor */
++	kSweetSensorTimeUsage = 2,	/* kHIDUsage_AppleVendorSensor_TimeSyncTimestamp */
++};
++
+ class SweetHIDOrientation : public IOHIDEventService {
+ 	OSDeclareDefaultStructors(SweetHIDOrientation);
+ public:
+@@ -825,6 +836,32 @@ SweetHIDOrientation::report(IOFixed x, IOFixed y, IOFixed z, int accuracy)
+ 	}
+ }
+ 
++static IOHIDEvent *
++sweetOrientationEvent(UInt64 now, UInt32 usage, IOOptionBits options)
++{
++	IOHIDEvent *event;
++	IOHIDEvent *child;
++
++	event = IOHIDEvent::orientationEvent(now, kIOHIDOrientationTypeCMUsage, options);
++	if (!event) {
++		return NULL;
++	}
++	event->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage, usage);
++
++	/*
++	 * CLOrientationNotifier reads this child with
++	 * sensorTimeFromHidChildEvent(); without it every orientation sample
++	 * reaches CoreMotion with a sensor time of 0 and is rejected as stale.
++	 */
++	child = IOHIDEvent::vendorDefinedEvent(now, kSweetSensorTimePage,
++	    kSweetSensorTimeUsage, 0, (UInt8 *)&now, sizeof(now));
++	if (child) {
++		event->appendChild(child);
++		child->release();
++	}
++	return event;
++}
++
+ void
+ SweetHIDOrientation::update(UInt32 usage)
+ {
+@@ -832,9 +869,8 @@ SweetHIDOrientation::update(UInt32 usage)
+ 
+ 	fUsage = usage;
+ 	IOLog("SWEET HID: device orientation 0x%x\n", (unsigned)usage);
+-	event = IOHIDEvent::orientationEvent(mach_absolute_time(), kIOHIDOrientationTypeCMUsage);
++	event = sweetOrientationEvent(mach_absolute_time(), usage, 0);
+ 	if (event) {
+-		event->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage, usage);
+ 		dispatchEvent(event);
+ 		event->release();
+ 	}
+@@ -843,16 +879,10 @@ SweetHIDOrientation::update(UInt32 usage)
+ IOHIDEvent *
+ SweetHIDOrientation::copyEvent(IOHIDEventType type, IOHIDEvent *matching __unused, IOOptionBits options)
+ {
+-	IOHIDEvent *event;
+-
+ 	if (type != kIOHIDEventTypeOrientation || fUsage == 0) {
+ 		return NULL;
+ 	}
+-	event = IOHIDEvent::orientationEvent(mach_absolute_time(), kIOHIDOrientationTypeCMUsage, options);
+-	if (event) {
+-		event->setIntegerValue(kIOHIDEventFieldOrientationDeviceOrientationUsage, fUsage);
+-	}
+-	return event;
++	return sweetOrientationEvent(mach_absolute_time(), fUsage, options);
+ }
+ 
+ /* key: 0 power (side button), 1 volume up, 2 volume down, 3 home */

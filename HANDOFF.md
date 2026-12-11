@@ -82,7 +82,30 @@ the cause candidate and the next experiment.
   every map/full/clear pass). No kernel flash is needed.
 
 **3. Auto-brightness and rotation (shared sensor prerequisite).**
-- **Newest state (2026-12-11, 0177 in the tree).** 0177 adds the third HID
+- **Newest state (2026-12-11, 0178 in the tree).** slpi36/slpi37 proved 0177's
+  service reaches CoreMotion: `hidwatch` lists `page=0x20 usage=0x8a
+  product=SweetHIDOrientation`, backboardd opens it, and the kernel logs each
+  classifier change (`0x69`, `0x64`, `0x65`, `0x68`, ...). backboardd's
+  CoreMotion then logs the same sequence as CM values (`4, 2, 0, 5, 3, ...`)
+  but rejects every one as `Skipping stale orientation (N @ 0)`. The time is
+  not taken from the orientation event: CoreLocation's
+  `sensorTimeFromHidChildEvent()` (called by locationd's
+  `CLOrientationNotifier::onIohidEvent`) reads a **child** vendor-defined
+  event whose usage page is `0xff15` (`kHIDPage_AppleVendorSensor`), usage 2
+  (`kHIDUsage_AppleVendorSensor_TimeSyncTimestamp`), data 8 bytes of mach
+  absolute time; `notifyAOO` drops the sample when that value is not newer
+  than the last, and with no child it is 0, so `0 >= 0` rejects everything.
+  0178 appends the child to both the live and cached orientation events.
+  Patch SHA-256
+  `b16c12d04917be2e71401ee4d9514c0a7f57416eb366e5e67d36bddc7a3082d4`.
+  Next: build via the `xnu` workflow, cold boot, wake/unlock, keep Safari
+  foregrounded and rotate. `oslog -l -t 60 backboardd SpringBoard` must stop
+  logging `Skipping stale orientation`; SpringBoard must log the interface
+  orientation change and the UI must rotate. Auto-brightness still needs the
+  end-to-end cover/uncover test; `mgquery-ent` reports
+  `AutoBrightnessAvailable=1` and `BrightnessLevelControlAvailable=1` but
+  `AmbientLightSensorExists=0`.
+- **0177 (2026-12-11, in the tree).** 0177 adds the third HID
   service rotation needs. slpi35's respring log proved the blocker:
   SpringBoard's CoreMotion `CLIoHidInterface` reports `Service for device with
   usage pair {32, 138} is not ready` (twice) and then `Could not set all
