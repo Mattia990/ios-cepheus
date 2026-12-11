@@ -864,6 +864,21 @@ Of the ~81 original ios-sweet kernel patches:
   Next: the `xnu` workflow, then slpi31 with `cepheusalsprox=0
   cepheusalsrearm=0 cepheusaccel=1 cepheussensorsdebug=1`, tilting the
   phone after the accelerometer is enabled.
+- 2026-12-11 slpi31 (0174, cold boot): the ALS came up faster than slpi30
+  (registry 55.286 s, enable 55.290, first report 55.516 = 24.700 lux).
+  The accelerometer SUID request was answered with a bare echo,
+  `0a 0d "accelerometer"` (15-byte body, no UID submessage), on all 10
+  tries, so step 11 gave up at 68.297 (ALS 2 reports, prox 0, accel 0).
+  libssc shows the SSC data type is `"accel"`, not the Android sensor
+  name. The run was ended with `tools/cepheus-cmd.py reboot` after the
+  failure; back in fastboot after 74 s, no crash.
+- 0175 (on top of 0174): sends `"accel"` in the SUID request and as the
+  wait type. The host test's SUID fixture is now `accel` and still passes
+  (discovery, attributes, two packed measurements); `-fsyntax-only`
+  exits 0. Patch SHA-256
+  `210d04dee7853cb1ed90c66578a616678b3d869aa52aabab62f8ddbcec28243c`.
+  Next: slpi32 with `cepheusalsprox=0 cepheusalsrearm=0 cepheusaccel=1
+  cepheussensorsdebug=1`, tilting the phone after the enable.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

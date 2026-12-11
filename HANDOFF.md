@@ -105,15 +105,17 @@ the cause candidate and the next experiment.
   cover/uncover over 8.8-1543.9 lux. Every body was the expected 16 bytes
   `0a 0c` + three packed floats + `10 03`; the 15 re-arms were harmless.
   The user rebooted to fastboot by hand at ~169 s (no crash). The ALS is
-  now proven end to end in the kernel. 0174 (in the tree, not built) adds
-  the accelerometer under `cepheusaccel=1`: it discovers the sensor, reads
-  its attributes, enables it continuously at the attribute rate capped to
-  50 Hz, and decodes 1025 `SscAccelerometerResponse` (packed or unpacked
-  X/Y/Z). Next: the `xnu` workflow, then slpi31 with `cepheusalsprox=0
-  cepheusalsrearm=0 cepheusaccel=1` and the phone tilted after the enable;
-  then publish the lux and axes to userspace, and revisit `proximity` (not
-  blocking the ALS). `fr169=2` is not the policy: slpi26's re-arm fatal'd
-  the DSP 17 ms later.
+  now proven end to end in the kernel. 0174 was built (kernel SHA-256
+  `e5074f54288f8725aae857a3dbeab8d1e9d8cdaf30af01ce9fb3ea1694eb0912`)
+  and run as slpi31: the ALS streamed again (first report 55.516 s at
+  24.700 lux) but the accelerometer SUID request returned a bare type echo
+  `0a 0d "accelerometer"` with no UID block for all 10 tries, so it was not
+  enabled. libssc's SSC data type is `"accel"`; 0175 (in the tree, not
+  built) sends that instead. Next: the `xnu` workflow, then slpi32 with
+  `cepheusalsprox=0 cepheusalsrearm=0 cepheusaccel=1` and the phone tilted
+  after the enable; then publish the lux and axes to userspace, and revisit
+  `proximity` (not blocking the ALS). `fr169=2` is not the policy:
+  slpi26's re-arm fatal'd the DSP 17 ms later.
 - **Observation.** The kernel publishes the fake `AppleARMBacklight` and drives the panel
   DCS `0x51`; the panel brightness path exists. There was **no** ambient-light or
   accelerometer driver in the tree, and the live DTB exposes no AP-side
@@ -751,19 +753,27 @@ the cause candidate and the next experiment.
   includes a 54-byte packed fixture (1.0/2.0/3.0 -> 1000 m-lux, 3
   intensities) and passes; the file passes kernel `-fsyntax-only`. slpi30
   then decoded 285 real reports (see the state above).
-- **0174 adds the accelerometer (in the tree, not built).**
+- **0174 adds the accelerometer (built and run as slpi31).**
   `xnu/patches/0174-cepheus-slpi-ssc-accelerometer.patch` (SHA-256
   `666e88f404456abb011a4b5d8c7c7e81bae7868b258f702d3a13b0cbfafdd2d1`)
   gives the ALS and the accelerometer dedicated UIDs so the second
-  discovery cannot steal the first sensor's dispatch, discovers
-  `"accelerometer"` under `cepheusaccel=1`, reads its attributes, and
+  discovery cannot steal the first sensor's dispatch, discovers the
+  accelerometer under `cepheusaccel=1`, reads its attributes, and
   enables it: continuous (513) with `SscEnableConfigRequest.sample_rate`
   taken from attribute 6, capped to 50 Hz (50 Hz fallback), or on-change
   (514) if its stream type says so. Measurements (1025) are decoded as
   `SscAccelerometerResponse` (packed or unpacked X/Y/Z floats plus
   accuracy) and printed in milli-m/s2. The host test covers discovery,
   attributes (`lsm6ds3c`, 50 Hz, stream 0) and two packed measurements;
-  the file passes kernel `-fsyntax-only`. Next boot is slpi31.
+  the file passes kernel `-fsyntax-only`. slpi31 showed the firmware
+  echoes `"accelerometer"` with no UID, so 0175 corrects the data type.
+- **0175 fixes the accelerometer's data type (in the tree, not built).**
+  `xnu/patches/0175-cepheus-slpi-ssc-accel-type.patch` (SHA-256
+  `210d04dee7853cb1ed90c66578a616678b3d869aa52aabab62f8ddbcec28243c`)
+  sends `"accel"` (libssc's `SSC_SENSOR_DATA_TYPE`) instead of
+  `"accelerometer"` in both the SUID request and the wait-type match. The
+  host test fixture and wait type are updated accordingly and it passes;
+  the file passes kernel `-fsyntax-only`. Next boot is slpi32.
 - **Also worth checking without a build.** Map sensor PDC output 25 to its
   source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
   17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.

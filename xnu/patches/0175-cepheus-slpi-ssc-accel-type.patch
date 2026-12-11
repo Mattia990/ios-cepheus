@@ -1,0 +1,17 @@
+diff --git a/bsd/dev/hakios.adsp.c b/bsd/dev/hakios.adsp.c
+index 300b49e..83f7672 100644
+--- a/bsd/dev/hakios.adsp.c
++++ b/bsd/dev/hakios.adsp.c
+@@ -6189,10 +6189,10 @@ step_ssc(void)
+ 		printf("adsp: %u: no enable answer after 3 s; measurements may still arrive\n", step);
+ 	}
+ 	if (accel_on) {
+-		strlcpy(ssc_wait_type, "accelerometer", sizeof(ssc_wait_type));
++		strlcpy(ssc_wait_type, "accel", sizeof(ssc_wait_type));
+ 		for (tries = 0; tries < 10; tries++) {
+ 			os_atomic_store(&ssc_suid_ready, 0, relaxed);
+-			length = ssc_suid_request(body, "accelerometer");
++			length = ssc_suid_request(body, "accel");
+ 			if (!ssc_send(0x600 + tries, SSC_UID_PLACEHOLDER, SSC_UID_PLACEHOLDER, SSC_MSG_SUID_REQUEST, body, length)) {
+ 				printf("adsp: %u: the accelerometer SUID request did not go\n", step);
+ 				break;
