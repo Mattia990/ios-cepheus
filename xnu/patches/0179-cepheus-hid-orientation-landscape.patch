@@ -1,0 +1,28 @@
+diff --git a/iokit/Kernel/arm/hid/SweetHID.cpp b/iokit/Kernel/arm/hid/SweetHID.cpp
+index 4ce763b..2e0a1d3 100644
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -793,8 +793,9 @@ SweetHIDOrientation::start(IOService *provider)
+  * Gravity cones: face up/down need |z| >= 0.75, portrait needs |y|, landscape
+  * needs |x|; anything in between is ambiguous. Six consecutive reports
+  * (~230 ms at 26 Hz) have to agree, which keeps handshake and typing jitter
+- * from flipping the UI. Touch sample signs are the Apple axes: face up z=-1,
+- * portrait y=-1, landscape-left (home button right) x=+1.
++ * from flipping the UI. These are the Apple gravity axes: face up z=-1,
++ * portrait y=-1, landscape-left (home button right, rotated counterclockwise)
++ * x=-1, landscape-right (home button left, rotated clockwise) x=+1.
+  */
+ void
+ SweetHIDOrientation::report(IOFixed x, IOFixed y, IOFixed z, int accuracy)
+@@ -816,9 +817,9 @@ SweetHIDOrientation::report(IOFixed x, IOFixed y, IOFixed z, int accuracy)
+ 		candidate = kSweetOrientPortrait;
+ 	} else if (fy >= 0.75f) {
+ 		candidate = kSweetOrientPortraitUpsideDown;
+-	} else if (fx >= 0.75f) {
+-		candidate = kSweetOrientLandscapeLeft;
+ 	} else if (fx <= -0.75f) {
++		candidate = kSweetOrientLandscapeLeft;
++	} else if (fx >= 0.75f) {
+ 		candidate = kSweetOrientLandscapeRight;
+ 	} else {
+ 		candidate = kSweetOrientAmbiguous;

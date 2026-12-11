@@ -945,6 +945,17 @@ Of the ~81 original ios-sweet kernel patches:
   never the problem. Both `update()` and `copyEvent()` build the child from
   the same `mach_absolute_time()` used for the parent. Patch SHA-256
   `b16c12d04917be2e71401ee4d9514c0a7f57416eb366e5e67d36bddc7a3082d4`.
+- 0179 (on top of 0178): slpi38 proved 0178 fixed the stale rejection; the UI
+  rotates. A 300 s `oslog -l` capture during rotation has 28 `AOO update`
+  samples, zero `Skipping stale orientation` and SpringBoard `Active
+  interface orientation changing ...`. The landscape cases were crossed,
+  though: the classifier mapped Apple gravity `x=+1` (home button left,
+  clockwise) to landscape left and `x=-1` (home button right,
+  counterclockwise) to landscape right, so a landscape image was 180 degrees
+  from the device. 0179 swaps the two x cones: `fx<=-0.75` ->
+  `kSweetOrientLandscapeLeft` (home button right), `fx>=0.75` ->
+  `kSweetOrientLandscapeRight` (home button left). Patch SHA-256
+  `947978aa98362e623074861305226aeab233d99ec28bb7cefc70bbce6ca025a1`.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

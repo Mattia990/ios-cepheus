@@ -82,7 +82,26 @@ the cause candidate and the next experiment.
   every map/full/clear pass). No kernel flash is needed.
 
 **3. Auto-brightness and rotation (shared sensor prerequisite).**
-- **Newest state (2026-12-11, 0178 in the tree).** slpi36/slpi37 proved 0177's
+- **Newest state (2026-12-11, 0179 in the tree).** slpi38 (0178) fixed the
+  stale rejection: a 300 s `oslog -l -t 300 backboardd SpringBoard locationd`
+  capture during rotation shows 28 `AOO update` samples, zero `Skipping stale
+  orientation`/`Event has no children`, and SpringBoard's `Active interface
+  orientation changing from ... to ...`; the UI rotates. The remaining defect
+  is a 180-degree landscape inversion: the classifier mapped Apple gravity
+  `x=+1` (home button left, clockwise rotation) to `landscapeLeft` and `x=-1`
+  (home button right, counterclockwise) to `landscapeRight`. Because
+  `UIDeviceOrientationLandscapeLeft` is home button **right** (`x=-1`) and
+  landscape-right is home button **left** (`x=+1`), both landscape images
+  were upside down. 0179 swaps the x cones (`fx<=-0.75` -> landscape left,
+  `fx>=0.75` -> landscape right) and fixes the comment. Patch SHA-256
+  `947978aa98362e623074861305226aeab233d99ec28bb7cefc70bbce6ca025a1`.
+  Next: build via the `xnu` workflow, cold boot, rotate both ways; with the
+  charging port on the right the UI must settle upright (interface
+  landscapeRight/home-button-right), not upside down. Auto-brightness still
+  needs the end-to-end cover/uncover test; `mgquery-ent` reports
+  `AutoBrightnessAvailable=1` and `BrightnessLevelControlAvailable=1` but
+  `AmbientLightSensorExists=0`.
+- **0178 (2026-12-11).** slpi36/slpi37 proved 0177's
   service reaches CoreMotion: `hidwatch` lists `page=0x20 usage=0x8a
   product=SweetHIDOrientation`, backboardd opens it, and the kernel logs each
   classifier change (`0x69`, `0x64`, `0x65`, `0x68`, ...). backboardd's
