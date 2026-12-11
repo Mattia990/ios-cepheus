@@ -879,6 +879,17 @@ Of the ~81 original ios-sweet kernel patches:
   `210d04dee7853cb1ed90c66578a616678b3d869aa52aabab62f8ddbcec28243c`.
   Next: slpi32 with `cepheusalsprox=0 cepheusalsrearm=0 cepheusaccel=1
   cepheussensorsdebug=1`, tilting the phone after the enable.
+- 2026-12-11 slpi32 (0175, kernel SHA-256
+  `fbd32433cea4c21484efa758937e150ef37eaf4e0212ece929d64bff4d8d1676`,
+  cold boot): the ALS first reported at 35.944 s (47.600 lux); the
+  accelerometer attributes arrived at 38.738 (`lsm6ds3c`, stream 0, rate
+  26.000 Hz, available 1, DRI 1), and the continuous enable was answered
+  at 38.745. The stream sent 2319 reports by 128.0 s (26 Hz); the user
+  tilted the phone through flat/portrait/landscape/face-down and x/y/z
+  followed the gravity vector (x -21.756..20.365, y -4.070..11.376, z
+  -17.631..27.211 mm/s2), settling back to z~9800. The ALS sent 138
+  reports in parallel. The run was ended with `tools/cepheus-cmd.py
+  reboot`; back in fastboot, no crash.
 - 2026-11-17 status decode: `43 05 01` = `EVT_TYPE_STATUS_FORCE_CAL` subtype `0x01`
   ("Mutual negative detect Force cal"), emitted right after every sense-on; TWRP reports
   the same and works. The old note about a distinct TWRP `43 05 02` was a misread: the

@@ -106,16 +106,20 @@ the cause candidate and the next experiment.
   `0a 0c` + three packed floats + `10 03`; the 15 re-arms were harmless.
   The user rebooted to fastboot by hand at ~169 s (no crash). The ALS is
   now proven end to end in the kernel. 0174 was built (kernel SHA-256
-  `e5074f54288f8725aae857a3dbeab8d1e9d8cdaf30af01ce9fb3ea1694eb0912`)
-  and run as slpi31: the ALS streamed again (first report 55.516 s at
-  24.700 lux) but the accelerometer SUID request returned a bare type echo
-  `0a 0d "accelerometer"` with no UID block for all 10 tries, so it was not
-  enabled. libssc's SSC data type is `"accel"`; 0175 (in the tree, not
-  built) sends that instead. Next: the `xnu` workflow, then slpi32 with
-  `cepheusalsprox=0 cepheusalsrearm=0 cepheusaccel=1` and the phone tilted
-  after the enable; then publish the lux and axes to userspace, and revisit
-  `proximity` (not blocking the ALS). `fr169=2` is not the policy:
-  slpi26's re-arm fatal'd the DSP 17 ms later.
+  `e5074f54288f8725aae857a3dbeab8d1e9d8cdaf30af01ce9fb3ea1694eb0912`);
+  slpi31 showed the registry echoes `"accelerometer"` with no UID, so 0175
+  (kernel SHA-256
+  `fbd32433cea4c21484efa758937e150ef37eaf4e0212ece929d64bff4d8d1676`)
+  sends `"accel"` and was run as slpi32: the ALS streamed (first report
+  35.944 s, 47.600 lux) and the accelerometer discovered as `lsm6ds3c`,
+  continuous, 26.000 Hz, DRI 1, enabled at 38.745 s and sent 2319 reports
+  at 26 Hz through 128.0 s while the user tilted it through flat,
+  portrait, landscape and face-down: x/y/z followed the gravity vector
+  (x -21.8..20.4, y -4.1..11.4, z -17.6..27.2 m/s2) and returned to
+  z~9.8. Both sensors are now proven in the kernel. Next: publish the lux
+  and axes to userspace (auto-brightness/auto-rotate) and revisit
+  `proximity` (not blocking). `fr169=2` is not the policy: slpi26's
+  re-arm fatal'd the DSP 17 ms later.
 - **Observation.** The kernel publishes the fake `AppleARMBacklight` and drives the panel
   DCS `0x51`; the panel brightness path exists. There was **no** ambient-light or
   accelerometer driver in the tree, and the live DTB exposes no AP-side
@@ -767,13 +771,15 @@ the cause candidate and the next experiment.
   attributes (`lsm6ds3c`, 50 Hz, stream 0) and two packed measurements;
   the file passes kernel `-fsyntax-only`. slpi31 showed the firmware
   echoes `"accelerometer"` with no UID, so 0175 corrects the data type.
-- **0175 fixes the accelerometer's data type (in the tree, not built).**
+- **0175 fixes the accelerometer's data type (built and run as slpi32).**
   `xnu/patches/0175-cepheus-slpi-ssc-accel-type.patch` (SHA-256
   `210d04dee7853cb1ed90c66578a616678b3d869aa52aabab62f8ddbcec28243c`)
   sends `"accel"` (libssc's `SSC_SENSOR_DATA_TYPE`) instead of
   `"accelerometer"` in both the SUID request and the wait-type match. The
   host test fixture and wait type are updated accordingly and it passes;
-  the file passes kernel `-fsyntax-only`. Next boot is slpi32.
+  the file passes kernel `-fsyntax-only`. slpi32 then discovered
+  `lsm6ds3c` (continuous, 26 Hz, DRI 1), enabled it at 38.745 s and
+  decoded 2319 reports whose axes followed the user's tilts.
 - **Also worth checking without a build.** Map sensor PDC output 25 to its
   source GPIO/IRQ: the give-up follows the `ak0991x_0.mag.config` read by
   17 ms, so a DRDY/INT line enabled by the sensor PD is the first suspect.
